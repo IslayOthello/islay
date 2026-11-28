@@ -14,11 +14,11 @@ namespace islay {
   namespace {
 
     struct alignas(16) EndgameTTEntry {
-      std::uint64_t key     = 0;
-      std::int8_t   lower   = -2;
-      std::int8_t   upper   = 2;
-      std::uint8_t  empties = 0;
-      std::uint8_t  pad     = 0;
+      std::uint64_t key       = 0;
+      std::int8_t   lower     = -2;
+      std::int8_t   upper     = 2;
+      std::uint8_t  empties   = 0;
+      std::uint8_t  best_move = NOMOVE;
     };
 
     // Per-thread 16 MiB transposition table = 1,048,576 slots of 16 bytes.
@@ -54,13 +54,14 @@ namespace islay {
       return (margin > 0) - (margin < 0);
     }
 
-    int solve_wld(const Board &b, int alpha, int beta, int empties) noexcept;
+    int solve_wld_impl(const Board &b, Bitboard moves, int alpha, int beta, int empties) noexcept;
 
     ISLAY_FORCEINLINE int solve2(const Board &b, Bitboard moves, int alpha, int beta) noexcept {
       if (!moves) {
-        const Board passed = b.passed();
-        if (passed.has_moves())
-          return -solve_wld(passed, -beta, -alpha, 2);
+        const Board    passed     = b.passed();
+        const Bitboard pass_moves = passed.moves();
+        if (pass_moves)
+          return -solve2(passed, pass_moves, -beta, -alpha);
         const int margin = popcount(b.player) - popcount(b.opponent);
         return (margin > 0) - (margin < 0);
       }
@@ -77,45 +78,45 @@ namespace islay {
       return alpha;
     }
 
-    int solve_wld(const Board &b, int alpha, int beta, int empties) noexcept {
+    int solve_wld_impl(const Board &b, Bitboard moves, int alpha, int beta, int empties) noexcept {
       if (empties == 1)
-        return solve1(b, b.moves());
+        return solve1(b, moves);
       if (empties == 2)
-        return solve2(b, b.moves(), alpha, beta);
+        return solve2(b, moves, alpha, beta);
 
-      const Bitboard moves = b.moves();
       if (!moves) {
-        const Board passed = b.passed();
-        if (passed.has_moves())
-          return -solve_wld(passed, -beta, -alpha, empties);
+        const Board    passed     = b.passed();
+        const Bitboard pass_moves = passed.moves();
+        if (pass_moves)
+          return -solve_wld_impl(passed, pass_moves, -beta, -alpha, empties);
         const int margin = popcount(b.player) - popcount(b.opponent);
         return (margin > 0) - (margin < 0);
       }
 
-      // Corners first for quick cutoffs
-      Bitboard m       = moves;
-      Bitboard corners = m & kCorners;
-      if (corners) {
-        Bitboard c = corners;
-        while (c) {
-          const Square sq    = pop_lsb(c);
-          const int    score = -solve_wld(b.play(sq), -beta, -alpha, empties - 1);
+      // Single legal move: skip TT and ordering
+      if (!(moves & (moves - 1))) {
+        const Board nb = b.play(lsb(moves));
+        return -solve_wld_impl(nb, nb.moves(), -beta, -alpha, empties - 1);
+      }
+
+      // Fast path for 3 empties: corners first, call solve2 directly
+      if (empties == 3) {
+        Bitboard m       = moves;
+        Bitboard corners = m & kCorners;
+        while (corners) {
+          const Square sq    = pop_lsb(corners);
+          const Board  nb    = b.play(sq);
+          const int    score = -solve2(nb, nb.moves(), -beta, -alpha);
           if (score >= beta)
             return score;
           if (score > alpha)
             alpha = score;
         }
         m &= ~kCorners;
-      }
-
-      if (!m)
-        return alpha;
-
-      // Fast path for small empties or 1 remaining move:
-      if (empties <= 4 || !(m & (m - 1))) {
         while (m) {
           const Square sq    = pop_lsb(m);
-          const int    score = -solve_wld(b.play(sq), -beta, -alpha, empties - 1);
+          const Board  nb    = b.play(sq);
+          const int    score = -solve2(nb, nb.moves(), -beta, -alpha);
           if (score >= beta)
             return score;
           if (score > alpha)
@@ -124,12 +125,60 @@ namespace islay {
         return alpha;
       }
 
-      // TT probe for deep endgames (empties >= 5)
-      const Board         canonical = b.canonical();
-      const std::uint64_t key       = hash_board(canonical.player, canonical.opponent);
-      const std::size_t   idx       = key & (kEndgameTTSlots - 1);
-      EndgameTTEntry     &entry     = g_endgame_tt[idx];
+      // Fast path for 4 empties: corners first, then odd-quadrant parity moves, skip TT
+      if (empties == 4) {
+        Bitboard m       = moves;
+        Bitboard corners = m & kCorners;
+        while (corners) {
+          const Square sq    = pop_lsb(corners);
+          const Board  nb    = b.play(sq);
+          const int    score = -solve_wld_impl(nb, nb.moves(), -beta, -alpha, 3);
+          if (score >= beta)
+            return score;
+          if (score > alpha)
+            alpha = score;
+        }
+        m &= ~kCorners;
+        if (m & (m - 1)) {
+          const Bitboard empty_bb = ~(b.player | b.opponent);
+          Bitboard       odd_q    = 0;
+          for (int q = 0; q < 4; ++q) {
+            if (popcount(empty_bb & kQuadrant[q]) & 1)
+              odd_q |= kQuadrant[q];
+          }
+          Bitboard odd_moves = m & odd_q;
+          if (odd_moves && odd_moves != m) {
+            m &= ~odd_moves;
+            while (odd_moves) {
+              const Square sq    = pop_lsb(odd_moves);
+              const Board  nb    = b.play(sq);
+              const int    score = -solve_wld_impl(nb, nb.moves(), -beta, -alpha, 3);
+              if (score >= beta)
+                return score;
+              if (score > alpha)
+                alpha = score;
+            }
+          }
+        }
+        while (m) {
+          const Square sq    = pop_lsb(m);
+          const Board  nb    = b.play(sq);
+          const int    score = -solve_wld_impl(nb, nb.moves(), -beta, -alpha, 3);
+          if (score >= beta)
+            return score;
+          if (score > alpha)
+            alpha = score;
+        }
+        return alpha;
+      }
 
+      // TT probe BEFORE searching corners so exact/cutoff entries return immediately
+      const auto [canonical, sym] = b.canonical_symmetry();
+      const std::uint64_t key     = hash_board(canonical.player, canonical.opponent);
+      const std::size_t   idx     = key & (kEndgameTTSlots - 1);
+      EndgameTTEntry     &entry   = g_endgame_tt[idx];
+
+      Square tt_move = NOMOVE;
       if (entry.key == key && entry.empties == empties) {
         if (entry.lower >= beta)
           return entry.lower;
@@ -139,78 +188,180 @@ namespace islay {
         beta  = std::min(beta, static_cast<int>(entry.upper));
         if (alpha >= beta)
           return alpha;
+        if (entry.best_move < 64) {
+          const int    inv_sym = (sym == 5 ? 6 : sym == 6 ? 5 : sym);
+          const Square sq      = symmetry_action(entry.best_move, inv_sym);
+          if (moves & square_bb(sq))
+            tt_move = sq;
+        }
       }
 
       const int orig_alpha = alpha;
+      Square    best_sq    = NOMOVE;
+      bool      searched   = false;
+      Bitboard  m          = moves;
 
-      // Min-mobility heuristic: sort moves by opponent mobility ascending
-      struct MoveScore {
-        Square sq;
-        int    opp_mobility;
-      };
-      std::array<MoveScore, 32> candidates;
-      int                       count = 0;
-      Bitboard                  rem   = m;
-      while (rem) {
-        const Square sq      = pop_lsb(rem);
-        const Board  nb      = b.play(sq);
-        const int    opp_mob = popcount(nb.moves());
-        if (opp_mob == 0) {
-          const int score = -solve_wld(nb, -beta, -alpha, empties - 1);
-          if (score >= beta) {
-            if (entry.key != key || entry.empties != empties) {
-              entry.key     = key;
-              entry.empties = static_cast<std::uint8_t>(empties);
-              entry.lower   = static_cast<std::int8_t>(score);
-              entry.upper   = 2;
-            } else {
-              entry.lower = std::max(entry.lower, static_cast<std::int8_t>(score));
-            }
-            return score;
-          }
-          if (score > alpha)
-            alpha = score;
+      auto store_fail_high = [&](int score, Square sq) noexcept {
+        const auto canon_best = static_cast<std::uint8_t>(symmetry_action(sq, sym));
+        if (entry.key != key || entry.empties != empties) {
+          entry.key       = key;
+          entry.empties   = static_cast<std::uint8_t>(empties);
+          entry.lower     = static_cast<std::int8_t>(score);
+          entry.upper     = 2;
+          entry.best_move = canon_best;
         } else {
-          candidates[count++] = {sq, opp_mob};
+          entry.lower     = std::max(entry.lower, static_cast<std::int8_t>(score));
+          entry.best_move = canon_best;
         }
-      }
+      };
 
-      for (int i = 1; i < count; ++i) {
-        MoveScore key_s = candidates[i];
-        int       j     = i - 1;
-        while (j >= 0 && candidates[j].opp_mobility > key_s.opp_mobility) {
-          candidates[j + 1] = candidates[j];
-          --j;
+      auto search_child = [&](const Board &nb, Bitboard nb_moves) noexcept -> int {
+        int score;
+        if (!searched || alpha + 1 >= beta) {
+          score = -solve_wld_impl(nb, nb_moves, -beta, -alpha, empties - 1);
+        } else {
+          score = -solve_wld_impl(nb, nb_moves, -alpha - 1, -alpha, empties - 1);
+          if (score > alpha && score < beta)
+            score = -solve_wld_impl(nb, nb_moves, -beta, -alpha, empties - 1);
         }
-        candidates[j + 1] = key_s;
-      }
+        searched = true;
+        return score;
+      };
 
-      for (int i = 0; i < count; ++i) {
-        const int score = -solve_wld(b.play(candidates[i].sq), -beta, -alpha, empties - 1);
+      // 1. Try TT best move first
+      if (tt_move != NOMOVE) {
+        const Board nb    = b.play(tt_move);
+        const int   score = search_child(nb, nb.moves());
         if (score >= beta) {
-          if (entry.key != key || entry.empties != empties) {
-            entry.key     = key;
-            entry.empties = static_cast<std::uint8_t>(empties);
-            entry.lower   = static_cast<std::int8_t>(score);
-            entry.upper   = 2;
-          } else {
-            entry.lower = std::max(entry.lower, static_cast<std::int8_t>(score));
-          }
+          store_fail_high(score, tt_move);
           return score;
         }
-        if (score > alpha)
-          alpha = score;
+        if (score > alpha) {
+          alpha   = score;
+          best_sq = tt_move;
+        }
+        m &= ~square_bb(tt_move);
+      }
+
+      // 2. Corners next
+      Bitboard corners = m & kCorners;
+      if (corners) {
+        Bitboard c = corners;
+        while (c) {
+          const Square sq    = pop_lsb(c);
+          const Board  nb    = b.play(sq);
+          const int    score = search_child(nb, nb.moves());
+          if (score >= beta) {
+            store_fail_high(score, sq);
+            return score;
+          }
+          if (score > alpha) {
+            alpha   = score;
+            best_sq = sq;
+          }
+        }
+        m &= ~kCorners;
+      }
+
+      if (m) {
+        if (!(m & (m - 1))) {
+          const Square sq    = lsb(m);
+          const Board  nb    = b.play(sq);
+          const int    score = search_child(nb, nb.moves());
+          if (score >= beta) {
+            store_fail_high(score, sq);
+            return score;
+          }
+          if (score > alpha) {
+            alpha   = score;
+            best_sq = sq;
+          }
+        } else {
+          // 3. Min-mobility heuristic with fast quadrant-parity tie-break (reuse nb and nb_moves)
+          const Bitboard empty_bb = ~(b.player | b.opponent);
+          Bitboard       odd_q    = 0;
+          for (int q = 0; q < 4; ++q) {
+            if (popcount(empty_bb & kQuadrant[q]) & 1)
+              odd_q |= kQuadrant[q];
+          }
+          struct MoveScore {
+            Square   sq;
+            Board    nb;
+            Bitboard nb_moves;
+            int      order_key;
+          };
+          std::array<MoveScore, 32> candidates;
+          int                       count = 0;
+          Bitboard                  rem   = m;
+          while (rem) {
+            const Square   sq       = pop_lsb(rem);
+            const Board    nb       = b.play(sq);
+            const Bitboard nb_moves = nb.moves();
+            if (!nb_moves) {
+              const int score = search_child(nb, 0);
+              if (score >= beta) {
+                store_fail_high(score, sq);
+                return score;
+              }
+              if (score > alpha) {
+                alpha   = score;
+                best_sq = sq;
+              }
+            } else {
+              const int      opp_mob      = popcount(nb_moves);
+              const Bitboard sq_bb        = square_bb(sq);
+              const int      parity_bonus = (odd_q & sq_bb) ? 1 : 0;
+              int            adj_penalty  = 0;
+              if (kXSquares & sq_bb) {
+                const Square c = (sq == 9 ? 0 : sq == 14 ? 7 : sq == 49 ? 56 : 63);
+                if (square_bb(c) & empty_bb)
+                  adj_penalty = 4;
+              } else if (kCSquares & sq_bb) {
+                const Square c = (sq == 1 || sq == 8 ? 0 : sq == 6 || sq == 15 ? 7 : sq == 48 || sq == 57 ? 56 : 63);
+                if (square_bb(c) & empty_bb)
+                  adj_penalty = 2;
+              }
+              candidates[count++] = {sq, nb, nb_moves, opp_mob * 4 - parity_bonus * 2 + adj_penalty};
+            }
+          }
+
+          for (int i = 1; i < count; ++i) {
+            MoveScore key_s = candidates[i];
+            int       j     = i - 1;
+            while (j >= 0 && candidates[j].order_key > key_s.order_key) {
+              candidates[j + 1] = candidates[j];
+              --j;
+            }
+            candidates[j + 1] = key_s;
+          }
+
+          for (int i = 0; i < count; ++i) {
+            const auto &cand  = candidates[i];
+            const int   score = search_child(cand.nb, cand.nb_moves);
+            if (score >= beta) {
+              store_fail_high(score, cand.sq);
+              return score;
+            }
+            if (score > alpha) {
+              alpha   = score;
+              best_sq = cand.sq;
+            }
+          }
+        }
       }
 
       if (entry.key != key || entry.empties != empties) {
-        entry.key     = key;
-        entry.empties = static_cast<std::uint8_t>(empties);
-        entry.lower   = -2;
-        entry.upper   = 2;
+        entry.key       = key;
+        entry.empties   = static_cast<std::uint8_t>(empties);
+        entry.lower     = -2;
+        entry.upper     = 2;
+        entry.best_move = NOMOVE;
       }
-      if (alpha <= orig_alpha)
+      if (best_sq != NOMOVE)
+        entry.best_move = static_cast<std::uint8_t>(symmetry_action(best_sq, sym));
+      if (alpha <= orig_alpha) {
         entry.upper = std::min(entry.upper, static_cast<std::int8_t>(alpha));
-      else {
+      } else {
         entry.lower = static_cast<std::int8_t>(alpha);
         entry.upper = static_cast<std::int8_t>(alpha);
       }
@@ -423,10 +574,11 @@ namespace islay {
 
   void clear_endgame_tt() noexcept {
     for (auto &e: g_endgame_tt) {
-      e.key     = 0;
-      e.lower   = -2;
-      e.upper   = 2;
-      e.empties = 0;
+      e.key       = 0;
+      e.lower     = -2;
+      e.upper     = 2;
+      e.empties   = 0;
+      e.best_move = NOMOVE;
     }
     for (auto &e: g_endgame_margin_tt) {
       e.key     = 0;
@@ -441,7 +593,7 @@ namespace islay {
       const int margin = popcount(board.player) - popcount(board.opponent);
       return (margin > 0) - (margin < 0);
     }
-    return solve_wld(board, -1, 1, empties);
+    return solve_wld_impl(board, board.moves(), -1, 1, empties);
   }
 
   int solve_exact_margin(const Board &board, int empties) noexcept { return solve_margin(board, -65, 65, empties); }
