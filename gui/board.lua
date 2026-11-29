@@ -38,6 +38,7 @@ function board:reset()
   self.initial_fen = nil
   self.initial_stm = nil
   self.animating_flips = {}
+  self.placing_anim = nil
   self.game_over = false
   self.winner = nil
   self.forced_pass = false
@@ -217,17 +218,37 @@ function board:apply_move(x, y, eval_score)
   self.grid[y][x] = moving_color
   self.disc_move_numbers[y][x] = move_no
 
+  self.placing_anim = { x = x, y = y, timer = 0, duration = 0.14, progress = 0, done = false }
+  local sorted_flips = {}
+  for _, f in ipairs(flips) do
+    local dx = f.x - x
+    local dy = f.y - y
+    table.insert(sorted_flips, {
+      x = f.x,
+      y = f.y,
+      dist = math.max(math.abs(dx), math.abs(dy)),
+      angle = math.atan2(dy, dx),
+    })
+  end
+  table.sort(sorted_flips, function(a, b)
+    if a.dist ~= b.dist then return a.dist < b.dist end
+    if a.y ~= b.y then return a.y < b.y end
+    return a.x < b.x
+  end)
+
   self.animating_flips = {}
-  for i, f in ipairs(flips) do
+  for _, f in ipairs(sorted_flips) do
     self.grid[f.y][f.x] = moving_color
     table.insert(self.animating_flips, {
       x = f.x,
       y = f.y,
       from_color = opp_color,
       to_color = moving_color,
-      delay = (i - 1) * 0.03,
+      angle = f.angle,
+      delay = 0.03 + (f.dist - 1) * 0.038,
       timer = 0,
-      duration = 0.20,
+      duration = 0.24,
+      progress = 0,
       done = false
     })
   end
@@ -496,6 +517,13 @@ function board:load_fen(fen_str, stm)
 end
 
 function board:update_animations(dt)
+  if self.placing_anim and not self.placing_anim.done then
+    self.placing_anim.timer = self.placing_anim.timer + dt
+    self.placing_anim.progress = math.min(1, self.placing_anim.timer / self.placing_anim.duration)
+    if self.placing_anim.progress >= 1 then
+      self.placing_anim.done = true
+    end
+  end
   for _, anim in ipairs(self.animating_flips) do
     if not anim.done then
       if anim.delay > 0 then
@@ -510,6 +538,7 @@ function board:update_animations(dt)
 end
 
 function board:is_animating()
+  if self.placing_anim and not self.placing_anim.done then return true end
   for _, anim in ipairs(self.animating_flips) do
     if not anim.done then return true end
   end

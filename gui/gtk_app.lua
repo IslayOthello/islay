@@ -8,6 +8,27 @@ local GLib    = lgi.require("GLib")
 local GObject = lgi.require("GObject")
 local cairo   = lgi.cairo
 
+local is_macos   = (jit and jit.os == "OSX") or false
+local is_windows = (jit and jit.os == "Windows") or (package.config:sub(1, 1) == "\\")
+
+local function has_mod(state, name)
+  if not state then return false end
+  if type(state) == "table" then return state[name] == true end
+  local mask = Gdk.ModifierType[name]
+  return (mask and bit and bit.band(state, mask) ~= 0) or false
+end
+
+local function is_primary_pressed(state)
+  if is_macos then
+    return has_mod(state, "META_MASK") or has_mod(state, "MOD2_MASK")
+  end
+  return has_mod(state, "CONTROL_MASK")
+end
+
+local function primary_hint(key_label)
+  return (is_macos and "⌘" or "Ctrl+") .. key_label
+end
+
 local board    = require("gui.board")
 local engine   = require("gui.engine")
 local openings = require("gui.openings")
@@ -697,6 +718,13 @@ function app.copy_fen()
   app.set_status("Copied FEN to clipboard")
 end
 
+function app.copy_moves()
+  local moves = app.board:to_uci_moves()
+  local cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+  cb:set_text(moves, -1)
+  app.set_status(moves ~= "" and ("Copied moves: " .. moves) or "No moves to copy")
+end
+
 function app.paste_fen()
   local cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
   local txt = cb:wait_for_text()
@@ -738,52 +766,80 @@ local function board_geometry(w, h)
   return ox, oy, size, margin, grid, cs
 end
 
-local function draw_disc(cr, cx, cy, r, color, move_num, is_last, alpha)
-  alpha = alpha or 1.0
+local function draw_disc_face(cr, r, color, move_num, is_last, alpha)
+  -- Two-tone beveled edge thickness skirt (visible bottom lip of real laminated Othello disc)
   cr:save()
-
-  -- Drop shadow
-  cr:arc(cx + 1.5, cy + 2.5, r, 0, math.pi * 2)
-  cr:set_source_rgba(0, 0, 0, 0.32 * alpha)
-  cr:fill()
-
-  -- Disc body gradient
-  local pat = cairo.Pattern.create_radial(cx - r * 0.3, cy - r * 0.3, r * 0.1, cx, cy, r)
+  cr:arc(0, r * 0.065, r, 0, math.pi * 2)
   if color == board.BLACK then
-    pat:add_color_stop_rgba(0.0, 0.28, 0.30, 0.34, alpha)
-    pat:add_color_stop_rgba(0.55, 0.11, 0.12, 0.14, alpha)
-    pat:add_color_stop_rgba(1.0, 0.03, 0.03, 0.04, alpha)
+    cr:set_source_rgba(0.18, 0.19, 0.22, 0.90 * alpha)
   else
-    pat:add_color_stop_rgba(0.0, 1.00, 1.00, 1.00, alpha)
-    pat:add_color_stop_rgba(0.70, 0.94, 0.95, 0.97, alpha)
-    pat:add_color_stop_rgba(1.0, 0.78, 0.81, 0.86, alpha)
+    cr:set_source_rgba(0.56, 0.59, 0.64, 0.92 * alpha)
   end
-  cr:arc(cx, cy, r, 0, math.pi * 2)
+  cr:fill()
+  cr:restore()
+
+  -- Disc body radial gradient (top-left studio key light)
+  local pat = cairo.Pattern.create_radial(-r * 0.30, -r * 0.32, r * 0.06, 0, 0, r * 1.05)
+  if color == board.BLACK then
+    pat:add_color_stop_rgba(0.0, 0.34, 0.36, 0.40, alpha)
+    pat:add_color_stop_rgba(0.35, 0.16, 0.17, 0.20, alpha)
+    pat:add_color_stop_rgba(0.78, 0.07, 0.08, 0.10, alpha)
+    pat:add_color_stop_rgba(1.0, 0.02, 0.02, 0.03, alpha)
+  else
+    pat:add_color_stop_rgba(0.0, 1.00, 1.00, 0.99, alpha)
+    pat:add_color_stop_rgba(0.52, 0.95, 0.95, 0.94, alpha)
+    pat:add_color_stop_rgba(0.84, 0.85, 0.86, 0.88, alpha)
+    pat:add_color_stop_rgba(1.0, 0.70, 0.72, 0.76, alpha)
+  end
+  cr:arc(0, 0, r, 0, math.pi * 2)
   cr:set_source(pat)
   cr:fill()
 
-  -- Rim stroke
-  cr:arc(cx, cy, r, 0, math.pi * 2)
+  -- Outer rim highlight & crisp edge
+  cr:arc(0, 0, r, 0, math.pi * 2)
   if color == board.BLACK then
-    cr:set_source_rgba(0.02, 0.02, 0.03, alpha)
+    cr:set_source_rgba(0.02, 0.02, 0.03, 0.95 * alpha)
   else
-    cr:set_source_rgba(0.68, 0.72, 0.78, alpha)
+    cr:set_source_rgba(0.62, 0.65, 0.70, 0.95 * alpha)
   end
-  cr:set_line_width(1.2)
+  cr:set_line_width(math.max(1.0, r * 0.045))
   cr:stroke()
+
+  -- Molded concentric inner groove (authentic Othello disc ring)
+  cr:arc(0, 0, r * 0.77, 0, math.pi * 2)
+  if color == board.BLACK then
+    cr:set_source_rgba(1, 1, 1, 0.08 * alpha)
+  else
+    cr:set_source_rgba(0.35, 0.38, 0.44, 0.18 * alpha)
+  end
+  cr:set_line_width(math.max(0.9, r * 0.035))
+  cr:stroke()
+
+  -- Subtle glossy top-left specular crescent
+  cr:save()
+  cr:arc(-r * 0.04, -r * 0.04, r * 0.80, math.pi * 1.12, math.pi * 1.56)
+  if color == board.BLACK then
+    cr:set_source_rgba(1, 1, 1, 0.16 * alpha)
+  else
+    cr:set_source_rgba(1, 1, 1, 0.55 * alpha)
+  end
+  cr:set_line_width(math.max(1.0, r * 0.05))
+  cr:set_line_cap(cairo.LineCap.ROUND)
+  cr:stroke()
+  cr:restore()
 
   -- Last move indicator
   if is_last then
-    cr:arc(cx, cy, r * 0.86, 0, math.pi * 2)
+    cr:arc(0, 0, r * 0.86, 0, math.pi * 2)
     cr:set_source_rgba(0.98, 0.74, 0.18, 0.95 * alpha)
-    cr:set_line_width(2.2)
+    cr:set_line_width(math.max(1.8, r * 0.085))
     cr:stroke()
   end
 
   -- Move number (WZebra style)
   if move_num and move_num > 0 then
     cr:select_font_face("Sans", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
-    cr:set_font_size(math.max(10, r * 0.56))
+    cr:set_font_size(math.max(10, r * 0.55))
     local txt = tostring(move_num)
     local ext = cr:text_extents(txt)
     if color == board.BLACK then
@@ -791,10 +847,80 @@ local function draw_disc(cr, cx, cy, r, color, move_num, is_last, alpha)
     else
       cr:set_source_rgba(0.12, 0.14, 0.18, 0.92 * alpha)
     end
-    cr:move_to(cx - ext.width / 2 - ext.x_bearing, cy - ext.height / 2 - ext.y_bearing)
+    cr:move_to(-ext.width / 2 - ext.x_bearing, -ext.height / 2 - ext.y_bearing)
     cr:show_text(txt)
   end
+end
 
+local function draw_disc(cr, cx, cy, r, color, move_num, is_last, alpha, scale)
+  alpha = alpha or 1.0
+  scale = scale or 1.0
+  cr:save()
+
+  -- Ambient occlusion + directional cast shadow on felt
+  cr:arc(cx + r * 0.03, cy + r * 0.06, r * scale * 1.03, 0, math.pi * 2)
+  cr:set_source_rgba(0, 0, 0, 0.22 * alpha)
+  cr:fill()
+  cr:arc(cx + r * 0.08, cy + r * 0.14, r * scale, 0, math.pi * 2)
+  cr:set_source_rgba(0, 0, 0, 0.34 * alpha)
+  cr:fill()
+
+  cr:translate(cx, cy)
+  if scale ~= 1.0 then
+    cr:scale(scale, scale)
+  end
+  draw_disc_face(cr, r, color, move_num, is_last, alpha)
+  cr:restore()
+end
+
+local function draw_flipping_disc(cr, cx, cy, r, anim, move_num, is_last)
+  local raw_p = anim.progress or 0
+  -- Smooth cosine ease-in-out
+  local p = 0.5 - 0.5 * math.cos(math.pi * raw_p)
+  local theta = p * math.pi
+  local cos_t = math.cos(theta)
+  local sin_t = math.sin(theta)
+  local showing_color = (cos_t >= 0) and anim.from_color or anim.to_color
+  local back_color = (showing_color == board.BLACK) and board.WHITE or board.BLACK
+  local squash = math.max(0.07, math.abs(cos_t))
+  local lift_y = -sin_t * r * 0.36
+  local zoom = 1.0 + sin_t * 0.10
+  local angle = anim.angle or 0
+
+  -- Detached soft cast shadow while the disc lifts & turns in mid-air
+  cr:save()
+  cr:translate(cx + r * (0.08 + 0.18 * sin_t), cy + r * (0.14 + 0.26 * sin_t))
+  cr:rotate(angle)
+  cr:scale(squash * zoom, zoom)
+  cr:arc(0, 0, r * (1.0 + 0.06 * sin_t), 0, math.pi * 2)
+  cr:set_source_rgba(0, 0, 0, 0.38 - 0.14 * sin_t)
+  cr:fill()
+  cr:restore()
+
+  cr:save()
+  cr:translate(cx, cy + lift_y)
+  cr:rotate(angle)
+
+  -- Side thickness edge of the two-tone disc when tilted
+  if sin_t > 0.04 then
+    local edge_offset = r * 0.18 * sin_t * ((cos_t >= 0) and -1 or 1)
+    cr:save()
+    cr:translate(edge_offset, 0)
+    cr:scale(squash * zoom, zoom)
+    cr:arc(0, 0, r, 0, math.pi * 2)
+    if back_color == board.BLACK then
+      cr:set_source_rgb(0.10, 0.11, 0.13)
+    else
+      cr:set_source_rgb(0.84, 0.85, 0.87)
+    end
+    cr:fill()
+    cr:restore()
+  end
+
+  cr:scale(squash * zoom, zoom)
+  cr:rotate(-angle)
+  local show_num = (math.abs(cos_t) >= 0.38) and move_num or 0
+  draw_disc_face(cr, r, showing_color, show_num, is_last, 1.0)
   cr:restore()
 end
 
@@ -802,15 +928,45 @@ local function on_draw_board(widget, cr)
   local alloc = widget:get_allocation()
   local ox, oy, size, margin, grid, cs = board_geometry(alloc.width, alloc.height)
 
-  -- 1. Outer Bezel (Satin dark wood/slate)
-  cr:set_source_rgb(0.10, 0.13, 0.11)
+  -- 1. Realistic Walnut / Mahogany Wooden Frame
+  local wood = cairo.Pattern.create_linear(ox, oy, ox + size, oy + size)
+  wood:add_color_stop_rgb(0.0, 0.25, 0.16, 0.10)
+  wood:add_color_stop_rgb(0.45, 0.19, 0.12, 0.075)
+  wood:add_color_stop_rgb(1.0, 0.13, 0.08, 0.05)
+  cr:set_source(wood)
   cr:rectangle(ox, oy, size, size)
   cr:fill()
 
-  -- Coordinates A-H, 1-8
-  cr:select_font_face("Monospace", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
-  cr:set_font_size(math.max(10, margin * 0.48))
-  cr:set_source_rgb(0.75, 0.80, 0.76)
+  -- Subtle wood grain bands on the frame
+  cr:save()
+  cr:rectangle(ox, oy, size, size)
+  cr:clip()
+  cr:set_line_width(1.4)
+  for k = -4, 14 do
+    local x0 = ox + k * (size * 0.085)
+    cr:set_source_rgba(0.06, 0.03, 0.015, 0.14)
+    cr:move_to(x0, oy)
+    cr:line_to(x0 + size * 0.35, oy + size)
+    cr:stroke()
+  end
+  -- Top-left frame bevel highlight & bottom-right shadow
+  cr:set_source_rgba(1, 0.90, 0.78, 0.18)
+  cr:set_line_width(2.0)
+  cr:move_to(ox + 1, oy + size - 1)
+  cr:line_to(ox + 1, oy + 1)
+  cr:line_to(ox + size - 1, oy + 1)
+  cr:stroke()
+  cr:set_source_rgba(0, 0, 0, 0.35)
+  cr:move_to(ox + size - 1, oy + 1)
+  cr:line_to(ox + size - 1, oy + size - 1)
+  cr:line_to(ox + 1, oy + size - 1)
+  cr:stroke()
+  cr:restore()
+
+  -- Coordinates A-H, 1-8 (warm brass/ivory engraving)
+  cr:select_font_face("Sans", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
+  cr:set_font_size(math.max(10, margin * 0.46))
+  cr:set_source_rgba(0.90, 0.82, 0.66, 0.90)
   for i = 0, 7 do
     local col = string.char(65 + i)
     local row = tostring(i + 1)
@@ -830,14 +986,21 @@ local function on_draw_board(widget, cr)
     cr:show_text(row)
   end
 
-  -- 2. Emerald Tournament Felt
+  -- 2. Tournament Emerald Felt with Tabletop Spotlight & Micro-Weave
   local gx, gy = ox + margin, oy + margin
-  cr:set_source_rgb(0.105, 0.41, 0.22)
+  local felt_pat = cairo.Pattern.create_radial(
+    gx + grid * 0.42, gy + grid * 0.38, grid * 0.05,
+    gx + grid * 0.50, gy + grid * 0.50, grid * 0.75
+  )
+  felt_pat:add_color_stop_rgb(0.0, 0.135, 0.485, 0.265)
+  felt_pat:add_color_stop_rgb(0.60, 0.105, 0.410, 0.220)
+  felt_pat:add_color_stop_rgb(1.0, 0.070, 0.310, 0.165)
+  cr:set_source(felt_pat)
   cr:rectangle(gx, gy, grid, grid)
   cr:fill()
 
-  -- Subtle alternating squares
-  cr:set_source_rgba(0, 0, 0, 0.04)
+  -- Subtle alternating squares & micro felt weave
+  cr:set_source_rgba(0, 0, 0, 0.035)
   for y = 0, 7 do
     for x = 0, 7 do
       if (x + y) % 2 == 1 then
@@ -847,9 +1010,27 @@ local function on_draw_board(widget, cr)
     end
   end
 
-  -- Grid lines
-  cr:set_source_rgb(0.05, 0.24, 0.12)
-  cr:set_line_width(1.1)
+  -- Inner recessed shadow along top & left rim where wooden frame sits above felt
+  cr:save()
+  cr:rectangle(gx, gy, grid, grid)
+  cr:clip()
+  local top_sh = cairo.Pattern.create_linear(gx, gy, gx, gy + 8)
+  top_sh:add_color_stop_rgba(0, 0, 0, 0, 0.42)
+  top_sh:add_color_stop_rgba(1, 0, 0, 0, 0.0)
+  cr:set_source(top_sh)
+  cr:rectangle(gx, gy, grid, 8)
+  cr:fill()
+  local left_sh = cairo.Pattern.create_linear(gx, gy, gx + 8, gy)
+  left_sh:add_color_stop_rgba(0, 0, 0, 0, 0.36)
+  left_sh:add_color_stop_rgba(1, 0, 0, 0, 0.0)
+  cr:set_source(left_sh)
+  cr:rectangle(gx, gy, 8, grid)
+  cr:fill()
+  cr:restore()
+
+  -- Outer recessed border & grid lines
+  cr:set_source_rgb(0.04, 0.18, 0.09)
+  cr:set_line_width(1.2)
   for i = 0, 8 do
     cr:move_to(gx + i * cs, gy)
     cr:line_to(gx + i * cs, gy + grid)
@@ -859,10 +1040,10 @@ local function on_draw_board(widget, cr)
   cr:stroke()
 
   -- 4 Star points (c3, g3, c7, g7 intersections -> 2, 6)
-  cr:set_source_rgb(0.05, 0.22, 0.11)
+  cr:set_source_rgb(0.035, 0.16, 0.08)
   for _, sx in ipairs({ 2, 6 }) do
     for _, sy in ipairs({ 2, 6 }) do
-      cr:arc(gx + sx * cs, gy + sy * cs, 3.6, 0, math.pi * 2)
+      cr:arc(gx + sx * cs, gy + sy * cs, 3.8, 0, math.pi * 2)
       cr:fill()
     end
   end
@@ -889,8 +1070,17 @@ local function on_draw_board(widget, cr)
     end
   end
 
-  -- 4. Discs
-  local disc_r = cs * 0.40
+  -- 4. Discs (static, placing drop-in, and 3D flipping wave)
+  local anim_by_cell = {}
+  if app.board.animating_flips then
+    for _, anim in ipairs(app.board.animating_flips) do
+      if not anim.done then
+        anim_by_cell[anim.y .. "_" .. anim.x] = anim
+      end
+    end
+  end
+
+  local disc_r = cs * 0.405
   for y = 1, 8 do
     for x = 1, 8 do
       local cell = app.board.grid[y][x]
@@ -899,7 +1089,19 @@ local function on_draw_board(widget, cr)
         local cy = gy + (y - 0.5) * cs
         local is_last = app.board.last_move and app.board.last_move.x == x and app.board.last_move.y == y
         local mnum = app.show_numbers and app.board:get_move_number(x, y) or 0
-        draw_disc(cr, cx, cy, disc_r, cell, mnum, is_last, 1.0)
+        local anim = anim_by_cell[y .. "_" .. x]
+        if anim then
+          draw_flipping_disc(cr, cx, cy, disc_r, anim, mnum, is_last)
+        else
+          local scale = 1.0
+          local p_anim = app.board.placing_anim
+          if p_anim and not p_anim.done and p_anim.x == x and p_anim.y == y then
+            local t = p_anim.progress or 0
+            -- Subtle crisp tactile settle (0.84 -> 1.03 -> 1.0)
+            scale = 0.84 + 0.16 * (1.0 - math.pow(1.0 - t, 2.6)) + 0.03 * math.sin(t * math.pi)
+          end
+          draw_disc(cr, cx, cy, disc_r, cell, mnum, is_last, 1.0, scale)
+        end
 
         -- Highlight discs that will flip on hover
         if hover_flips[y .. "_" .. x] then
@@ -1446,10 +1648,16 @@ combobox button { padding: 3px 8px; min-height: 24px; font-size: 11px; border-ra
 notebook tab { padding: 5px 12px; font-size: 11px; font-weight: 600; }
 ]]
 
-local function add_menu_item(menu, label, accel_group, key, mods, cb)
+local function add_menu_item(menu, label, accel_group, accel_str, cb, sensitive)
   local item = Gtk.MenuItem.new_with_label(label)
-  if accel_group and key then
-    item:add_accelerator("activate", accel_group, Gdk.keyval_from_name(key), mods or 0, Gtk.AccelFlags.VISIBLE)
+  if accel_group and accel_str and accel_str ~= "" then
+    local keyval, mods = Gtk.accelerator_parse(accel_str)
+    if keyval and keyval ~= 0 then
+      item:add_accelerator("activate", accel_group, keyval, mods, Gtk.AccelFlags.VISIBLE)
+    end
+  end
+  if sensitive ~= nil then
+    item:set_sensitive(sensitive)
   end
   item.on_activate = cb
   menu:append(item)
@@ -1503,69 +1711,127 @@ function app.build_ui()
   local accel = Gtk.AccelGroup()
   win:add_accel_group(accel)
 
+  local function is_editable_focus()
+    local f = win:get_focus()
+    return f ~= nil and Gtk.Editable:is_type_of(f)
+  end
+
   local root_vbox = Gtk.Box { orientation = Gtk.Orientation.VERTICAL, spacing = 0 }
   win:add(root_vbox)
 
-  -- 1. Native Gtk.MenuBar
+  -- 1. Native Gtk.MenuBar (OS-aware accelerators: Cmd on macOS, Ctrl on Windows/Linux)
   local menubar = Gtk.MenuBar()
-  local ctrl_mask = Gdk.ModifierType.CONTROL_MASK
 
   local file_menu = Gtk.Menu()
-  add_menu_item(file_menu, "New Game", accel, "n", ctrl_mask, function() app.new_game() end)
+  add_menu_item(file_menu, "New Game", accel, "<Primary>n", function() app.new_game() end)
   file_menu:append(Gtk.SeparatorMenuItem())
-  add_menu_item(file_menu, "Copy FEN", accel, "c", ctrl_mask, function() app.copy_fen() end)
-  add_menu_item(file_menu, "Paste FEN", accel, "v", ctrl_mask, function() app.paste_fen() end)
+  add_menu_item(file_menu, "Copy FEN", accel, "<Primary>c", function() app.copy_fen() end)
+  add_menu_item(file_menu, "Copy Moves (UCI)", accel, "<Primary><Shift>c", function() app.copy_moves() end)
+  add_menu_item(file_menu, "Paste FEN", accel, "<Primary>v", function() app.paste_fen() end)
   file_menu:append(Gtk.SeparatorMenuItem())
-  add_menu_item(file_menu, "Quit", accel, "q", ctrl_mask, function() win:destroy() end)
+  add_menu_item(file_menu, "Quit", accel, "<Primary>q", function() win:destroy() end)
   local file_root = Gtk.MenuItem.new_with_label("File")
   file_root:set_submenu(file_menu)
   menubar:append(file_root)
 
   local game_menu = Gtk.Menu()
-  add_menu_item(game_menu, "Play Black vs Islay", nil, nil, nil, function() app.set_mode(1) end)
-  add_menu_item(game_menu, "Play White vs Islay", nil, nil, nil, function() app.set_mode(2) end)
-  add_menu_item(game_menu, "Two Players (Manual)", nil, nil, nil, function() app.set_mode(3) end)
-  add_menu_item(game_menu, "Self-Play (AI vs AI)", nil, nil, nil, function() app.set_mode(4) end)
-  add_menu_item(game_menu, "Observer (Watch & Step)", nil, nil, nil, function() app.set_mode(5) end)
+  add_menu_item(game_menu, "Play Black vs Islay", nil, nil, function() app.set_mode(1) end)
+  add_menu_item(game_menu, "Play White vs Islay", nil, nil, function() app.set_mode(2) end)
+  add_menu_item(game_menu, "Two Players (Manual)", nil, nil, function() app.set_mode(3) end)
+  add_menu_item(game_menu, "Self-Play (AI vs AI)", nil, nil, function() app.set_mode(4) end)
+  add_menu_item(game_menu, "Observer (Watch & Step)", nil, nil, function() app.set_mode(5) end)
   game_menu:append(Gtk.SeparatorMenuItem())
-  add_menu_item(game_menu, "Takeback (Undo)", accel, "z", ctrl_mask, function() app.undo() end)
-  add_menu_item(game_menu, "Step Forward (Redo)", accel, "y", ctrl_mask, function() app.redo() end)
-  add_menu_item(game_menu, "Pass Turn", accel, "space", 0, function() app.do_pass() end)
+  add_menu_item(game_menu, "Takeback (Undo)", accel, "<Primary>z", function() app.undo() end)
+  add_menu_item(game_menu, "Step Forward (Redo)", accel,
+    is_macos and "<Primary><Shift>z" or "<Primary>y", function() app.redo() end)
+  add_menu_item(game_menu, "Jump to Start", accel, is_macos and "<Primary>Left" or "Home", function() app.goto_ply(0) end)
+  add_menu_item(game_menu, "Jump to End", accel, is_macos and "<Primary>Right" or "End", function() app.goto_ply(#app.board.history) end)
+  add_menu_item(game_menu, "Pass Turn", accel, "space", function() app.do_pass() end)
   local game_root = Gtk.MenuItem.new_with_label("Game")
   game_root:set_submenu(game_menu)
   menubar:append(game_root)
 
   local eng_menu = Gtk.Menu()
-  add_menu_item(eng_menu, "Hint Best Move", accel, "h", 0, function() app.request_hint() end)
-  add_menu_item(eng_menu, "Toggle Live MCTS (go infinite)", accel, "a", 0, function()
+  add_menu_item(eng_menu, "Hint Best Move", accel, "h", function() app.request_hint() end)
+  add_menu_item(eng_menu, "Toggle Live MCTS (go infinite)", accel, "a", function()
     app.btn_analyze:set_active(not app.btn_analyze:get_active())
   end)
-  add_menu_item(eng_menu, "Stop Search", accel, "s", 0, function() app.stop_search() end)
+  add_menu_item(eng_menu, "Stop Search", accel, "s", function() app.stop_search() end)
   eng_menu:append(Gtk.SeparatorMenuItem())
-  add_menu_item(eng_menu, "Run Perft (Depth 5)", accel, "p", 0, function() app.run_perft(5) end)
+  add_menu_item(eng_menu, "Run Perft (Depth 5)", accel, "p", function() app.run_perft(5) end)
   eng_menu:append(Gtk.SeparatorMenuItem())
-  add_menu_item(eng_menu, "Load Eval File...", accel, "o", ctrl_mask, function()
+  add_menu_item(eng_menu, "Load Eval File...", accel, "<Primary>o", function()
     local fn = app.load_eval_file_dialog(app.win)
     if fn then app.load_eval_file(fn) end
   end)
-  add_menu_item(eng_menu, "Engine Settings...", accel, "comma", ctrl_mask, function() app.open_engine_settings() end)
+  add_menu_item(eng_menu, "Engine Settings...", accel, "<Primary>comma", function() app.open_engine_settings() end)
   local eng_root = Gtk.MenuItem.new_with_label("Engine")
   eng_root:set_submenu(eng_menu)
   menubar:append(eng_root)
 
   local view_menu = Gtk.Menu()
-  add_menu_item(view_menu, "Toggle Move Numbers", accel, "1", ctrl_mask, function()
-    app.show_numbers = not app.show_numbers; app.board_da:queue_draw()
+  add_menu_item(view_menu, "Toggle Move Numbers", accel, "<Primary>1", function()
+    app.show_numbers = not app.show_numbers
+    if app.chk_num then app.chk_num:set_active(app.show_numbers) end
+    app.board_da:queue_draw()
   end)
-  add_menu_item(view_menu, "Toggle MCTS Overlay", accel, "2", ctrl_mask, function()
-    app.show_mcts_overlay = not app.show_mcts_overlay; app.board_da:queue_draw()
+  add_menu_item(view_menu, "Toggle MCTS Overlay", accel, "<Primary>2", function()
+    app.show_mcts_overlay = not app.show_mcts_overlay
+    if app.chk_mcts then app.chk_mcts:set_active(app.show_mcts_overlay) end
+    app.board_da:queue_draw()
   end)
-  add_menu_item(view_menu, "Toggle Winrate Curve", accel, "3", ctrl_mask, function()
+  add_menu_item(view_menu, "Toggle Winrate Curve", accel, "<Primary>3", function()
     app.show_graph = not app.show_graph; app.refresh_ui()
   end)
   local view_root = Gtk.MenuItem.new_with_label("View")
   view_root:set_submenu(view_menu)
   menubar:append(view_root)
+
+  -- Cross-platform secondary & navigation keybindings
+  win:add_events(Gdk.EventMask.KEY_PRESS_MASK)
+  win.on_key_press_event = function(_, ev)
+    if is_editable_focus() then return false end
+    local kv = ev.keyval
+    local primary = is_primary_pressed(ev.state)
+    local shift = has_mod(ev.state, "SHIFT_MASK")
+    local alt = has_mod(ev.state, "MOD1_MASK")
+
+    -- Support both Cmd+Shift+Z and Ctrl+Y / Cmd+Y for Redo across macOS and Windows
+    if primary and not alt then
+      if (kv == Gdk.KEY_y or kv == Gdk.KEY_Y) and not shift then
+        app.redo()
+        return true
+      elseif (kv == Gdk.KEY_z or kv == Gdk.KEY_Z) and shift then
+        app.redo()
+        return true
+      end
+    end
+
+    -- Navigation keys without Ctrl/Cmd/Alt
+    if not primary and not alt then
+      if kv == Gdk.KEY_Left then
+        app.undo()
+        return true
+      elseif kv == Gdk.KEY_Right then
+        app.redo()
+        return true
+      elseif kv == Gdk.KEY_Home then
+        app.goto_ply(0)
+        return true
+      elseif kv == Gdk.KEY_End then
+        app.goto_ply(#app.board.history)
+        return true
+      elseif kv == Gdk.KEY_Escape then
+        if app.board.setup_mode and app.chk_setup then
+          app.chk_setup:set_active(false)
+        else
+          app.stop_search()
+        end
+        return true
+      end
+    end
+    return false
+  end
 
   root_vbox:pack_start(menubar, false, false, 0)
 
@@ -1668,17 +1934,132 @@ function app.build_ui()
     Gdk.EventMask.LEAVE_NOTIFY_MASK
   )
   app.board_da.on_draw = on_draw_board
-  app.board_da.on_button_press_event = function(widget, ev)
-    if ev.button == 1 then
-      local alloc = widget:get_allocation()
-      local ox, oy, _, margin, _, cs = board_geometry(alloc.width, alloc.height)
-      local gx, gy = ox + margin, oy + margin
-      local x = math.floor((ev.x - gx) / cs) + 1
-      local y = math.floor((ev.y - gy) / cs) + 1
-      if x >= 1 and x <= 8 and y >= 1 and y <= 8 then
-        app.play_human_move(x, y)
+
+  local function show_board_context_menu(ev, x, y)
+    local menu = Gtk.Menu()
+    local in_board = (x and y and x >= 1 and x <= 8 and y >= 1 and y <= 8)
+    local uci = in_board and board.to_uci(x, y) or nil
+    local sq_label = uci and uci:upper() or nil
+    local redo_hint = is_macos and "⌘⇧Z" or "Ctrl+Y"
+
+    if app.board.setup_mode then
+      if sq_label then
+        add_menu_item(menu, "Place ● Black at " .. sq_label, nil, nil, function()
+          app.board:set_piece(x, y, board.BLACK); app.refresh_ui()
+        end)
+        add_menu_item(menu, "Place ○ White at " .. sq_label, nil, nil, function()
+          app.board:set_piece(x, y, board.WHITE); app.refresh_ui()
+        end)
+        add_menu_item(menu, "Clear " .. sq_label, nil, nil, function()
+          app.board:set_piece(x, y, board.EMPTY); app.refresh_ui()
+        end)
+        menu:append(Gtk.SeparatorMenuItem())
       end
+      local next_side = (app.board.turn == board.BLACK) and "White" or "Black"
+      add_menu_item(menu, "Switch Side to Move → " .. next_side, nil, nil, function()
+        app.board.turn = app.board:opponent(app.board.turn)
+        app.board:rebuild_rep_from_grid()
+        app.refresh_ui()
+      end)
+      add_menu_item(menu, "Invert Board Colors", nil, nil, function()
+        app.board:invert_board(); app.refresh_ui()
+      end)
+      add_menu_item(menu, "Clear Board", nil, nil, function()
+        app.board:clear_board(); app.refresh_ui()
+      end)
+      menu:append(Gtk.SeparatorMenuItem())
+      add_menu_item(menu, "Apply & Exit Setup Mode", nil, nil, function()
+        if app.chk_setup then app.chk_setup:set_active(false) end
+      end)
+    else
+      if sq_label and not app.board.game_over and not app.is_ai_turn() then
+        local legal_moves = app.board:get_legal_moves(app.board.turn)
+        local m = legal_moves[uci]
+        if m then
+          add_menu_item(menu, string.format("Play %s (+%d)", sq_label, #m.flips), nil, nil, function()
+            app.play_human_move(x, y)
+          end)
+          menu:append(Gtk.SeparatorMenuItem())
+        end
+      end
+
+      add_menu_item(menu, app.analyzing and "Stop Analyze (∞)   [A]" or "Analyze Position (∞)   [A]",
+        nil, nil, function()
+          app.btn_analyze:set_active(not app.btn_analyze:get_active())
+        end, not app.board.game_over)
+      add_menu_item(menu, "Hint Best Move   [H]", nil, nil, function() app.request_hint() end,
+        not app.board.game_over)
+      if app.engine.state == "searching" then
+        add_menu_item(menu, "Stop Search   [S]", nil, nil, function() app.stop_search() end)
+      end
+      if app.board.forced_pass then
+        add_menu_item(menu, "Pass Turn   [Space]", nil, nil, function() app.do_pass() end)
+      end
+
+      menu:append(Gtk.SeparatorMenuItem())
+      add_menu_item(menu, "Undo   [" .. primary_hint("Z") .. "]", nil, nil, function() app.undo() end,
+        app.board:can_undo())
+      add_menu_item(menu, "Redo   [" .. redo_hint .. "]", nil, nil, function() app.redo() end,
+        app.board:can_redo())
+
+      menu:append(Gtk.SeparatorMenuItem())
+      add_menu_item(menu, "Copy FEN   [" .. primary_hint("C") .. "]", nil, nil, function() app.copy_fen() end)
+      add_menu_item(menu, "Paste FEN   [" .. primary_hint("V") .. "]", nil, nil, function() app.paste_fen() end)
+      add_menu_item(menu, "Copy Moves (UCI)   [" .. (is_macos and "⌘⇧C" or "Ctrl+Shift+C") .. "]",
+        nil, nil, function() app.copy_moves() end, #app.board.history > 0)
+
+      menu:append(Gtk.SeparatorMenuItem())
+      add_menu_item(menu, (app.show_numbers and "✓ " or "") .. "Move Numbers   [" .. primary_hint("1") .. "]",
+        nil, nil, function()
+          app.show_numbers = not app.show_numbers
+          if app.chk_num then app.chk_num:set_active(app.show_numbers) end
+          app.board_da:queue_draw()
+        end)
+      add_menu_item(menu, (app.show_mcts_overlay and "✓ " or "") .. "MCTS Overlay   [" .. primary_hint("2") .. "]",
+        nil, nil, function()
+          app.show_mcts_overlay = not app.show_mcts_overlay
+          if app.chk_mcts then app.chk_mcts:set_active(app.show_mcts_overlay) end
+          app.board_da:queue_draw()
+        end)
+      add_menu_item(menu, "Position Setup Mode...", nil, nil, function()
+        if app.notebook then app.notebook:set_current_page(2) end
+        if app.chk_setup then app.chk_setup:set_active(true) end
+      end)
+      add_menu_item(menu, "Load Eval File...   [" .. primary_hint("O") .. "]", nil, nil, function()
+        local fn = app.load_eval_file_dialog(app.win)
+        if fn then app.load_eval_file(fn) end
+      end)
     end
+
+    menu:show_all()
+    if ev then
+      menu:popup_at_pointer(ev)
+    else
+      menu:popup_at_widget(app.board_da, Gdk.Gravity.CENTER, Gdk.Gravity.CENTER, nil)
+    end
+  end
+
+  app.board_da.on_button_press_event = function(widget, ev)
+    local alloc = widget:get_allocation()
+    local ox, oy, _, margin, _, cs = board_geometry(alloc.width, alloc.height)
+    local gx, gy = ox + margin, oy + margin
+    local x = math.floor((ev.x - gx) / cs) + 1
+    local y = math.floor((ev.y - gy) / cs) + 1
+    local in_board = (x >= 1 and x <= 8 and y >= 1 and y <= 8)
+
+    local is_context_click = (ev.button == 3) or (is_macos and ev.button == 1 and has_mod(ev.state, "CONTROL_MASK"))
+    if is_context_click then
+      show_board_context_menu(ev, in_board and x or nil, in_board and y or nil)
+      return true
+    elseif ev.button == 1 and in_board then
+      app.play_human_move(x, y)
+    end
+    return true
+  end
+  app.board_da.on_popup_menu = function()
+    local hx = app.hovered_cell and app.hovered_cell.x or nil
+    local hy = app.hovered_cell and app.hovered_cell.y or nil
+    show_board_context_menu(nil, hx, hy)
     return true
   end
   app.board_da.on_motion_notify_event = function(widget, ev)
@@ -1710,11 +2091,13 @@ function app.build_ui()
   local chk_num = Gtk.CheckButton.new_with_label("Move Numbers")
   chk_num:set_active(true)
   chk_num.on_toggled = function() app.show_numbers = chk_num:get_active(); app.board_da:queue_draw() end
+  app.chk_num = chk_num
   board_opts:pack_start(chk_num, false, false, 0)
 
   local chk_mcts = Gtk.CheckButton.new_with_label("MCTS Winrate")
   chk_mcts:set_active(true)
   chk_mcts.on_toggled = function() app.show_mcts_overlay = chk_mcts:get_active(); app.board_da:queue_draw() end
+  app.chk_mcts = chk_mcts
   board_opts:pack_start(chk_mcts, false, false, 0)
 
   local chk_autoeval = Gtk.CheckButton.new_with_label("Auto Eval")
@@ -1864,6 +2247,7 @@ function app.build_ui()
   -- Tab 3: Position Setup
   local setup_box = Gtk.Box { orientation = Gtk.Orientation.VERTICAL, spacing = 10, margin = 12 }
   local chk_setup = Gtk.CheckButton.new_with_label("Enable Board Edit Mode (Click squares to place)")
+  app.chk_setup = chk_setup
   chk_setup.on_toggled = function()
     app.board.setup_mode = chk_setup:get_active()
     app.set_status(app.board.setup_mode and "Position Setup Mode active" or "Resumed match")
@@ -2088,8 +2472,20 @@ app.build_ui()
 app.engine:start()
 app.refresh_ui()
 
+local last_tick_us = GLib.get_monotonic_time()
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, function()
+  local now_us = GLib.get_monotonic_time()
+  local dt = math.min(0.05, math.max(0.001, (now_us - last_tick_us) / 1000000.0))
+  last_tick_us = now_us
+
   app.engine:update()
+
+  if app.board:is_animating() then
+    app.board:update_animations(dt)
+    if app.board_da then
+      app.board_da:queue_draw()
+    end
+  end
 
   -- Smoothly animate Eval Bar toward target winrate during thinking/searching
   local target_wr = q_to_winrate(app.black_q or 0.0)
