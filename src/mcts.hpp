@@ -32,6 +32,7 @@ namespace islay {
     int                                     endgame_margin_empties = 12;
     int                                     batch_size             = 1;
     bool                                    q_aware_early_stop     = true;
+    bool                                    stop_on_proven         = false;
     bool                                    tactical_bias          = false;
     double                                  fpu_reduction          = 0.2;
     std::function<void(const MctsResult &)> progress;
@@ -75,6 +76,7 @@ namespace islay {
     [[nodiscard]] std::uint64_t root_visits() const noexcept;
     [[nodiscard]] const Board  &root_board() const noexcept;
     [[nodiscard]] bool          can_reuse(const Board &target) const noexcept;
+    [[nodiscard]] std::uint64_t subtree_visits(const Board &target) const noexcept;
 
     struct Impl;
     [[nodiscard]] Impl       *impl() noexcept { return impl_.get(); }

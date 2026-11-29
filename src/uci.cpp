@@ -7,7 +7,9 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -84,6 +86,133 @@ namespace islay {
       const int secs = static_cast<int>(seconds) % 60;
       return std::to_string(mins) + "m " + std::to_string(secs) + "s";
     }
+
+    class CentralBatcher {
+    public:
+      explicit CentralBatcher(Evaluator &backend, std::size_t max_batch = 128) :
+          backend_(backend), max_batch_(max_batch) {
+        server_ = std::thread(&CentralBatcher::run, this);
+      }
+      ~CentralBatcher() { stop(); }
+
+      void stop() {
+        {
+          const std::lock_guard lock(mutex_);
+          if (stopping_)
+            return;
+          stopping_ = true;
+        }
+        cv_server_.notify_all();
+        if (server_.joinable())
+          server_.join();
+      }
+
+      void evaluate(std::span<const Board> boards, std::span<Evaluation> outputs, std::stop_token stop) {
+        if (boards.empty() || stop.stop_requested())
+          return;
+        Request req(boards, outputs, stop);
+        {
+          const std::lock_guard lock(mutex_);
+          queue_.push_back(&req);
+          queued_boards_ += boards.size();
+        }
+        cv_server_.notify_one();
+        std::unique_lock lock(req.mutex);
+        req.cv.wait(lock, [&] { return req.done; });
+        if (req.error)
+          std::rethrow_exception(req.error);
+      }
+
+    private:
+      struct Request {
+        Request(std::span<const Board> b, std::span<Evaluation> o, std::stop_token s) :
+            boards(b), outputs(o), stop(s) {}
+        std::span<const Board>  boards;
+        std::span<Evaluation>   outputs;
+        std::stop_token         stop;
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    done = false;
+        std::exception_ptr      error;
+      };
+
+      void run() {
+        std::vector<Request *>  batch_reqs;
+        std::vector<Board>      batch_boards;
+        std::vector<Evaluation> batch_outputs;
+        batch_boards.reserve(max_batch_);
+        batch_outputs.reserve(max_batch_);
+
+        while (true) {
+          batch_reqs.clear();
+          batch_boards.clear();
+          std::unique_lock lock(mutex_);
+          cv_server_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+          if (stopping_ && queue_.empty())
+            break;
+          if (queued_boards_ < 64 && !stopping_) {
+            cv_server_.wait_for(lock, std::chrono::microseconds(300),
+                                [&] { return stopping_ || queued_boards_ >= 64; });
+          }
+          while (!queue_.empty()) {
+            Request *r = queue_.front();
+            if (!batch_boards.empty() && batch_boards.size() + r->boards.size() > max_batch_)
+              break;
+            queue_.pop_front();
+            queued_boards_ -= r->boards.size();
+            batch_reqs.push_back(r);
+            batch_boards.insert(batch_boards.end(), r->boards.begin(), r->boards.end());
+            if (batch_boards.size() >= max_batch_)
+              break;
+          }
+          lock.unlock();
+
+          if (batch_boards.empty())
+            continue;
+          std::exception_ptr err;
+          try {
+            batch_outputs.resize(batch_boards.size());
+            backend_.evaluate(batch_boards, batch_outputs, {});
+          } catch (...) {
+            err = std::current_exception();
+          }
+          std::size_t offset = 0;
+          for (Request *r: batch_reqs) {
+            if (!err) {
+              std::copy_n(batch_outputs.begin() + static_cast<std::ptrdiff_t>(offset), r->boards.size(),
+                          r->outputs.begin());
+            }
+            offset += r->boards.size();
+            {
+              const std::lock_guard rlock(r->mutex);
+              r->error = err;
+              r->done  = true;
+              r->cv.notify_one();
+            }
+          }
+        }
+      }
+
+      Evaluator              &backend_;
+      std::size_t             max_batch_;
+      std::mutex              mutex_;
+      std::condition_variable cv_server_;
+      std::deque<Request *>   queue_;
+      std::size_t             queued_boards_ = 0;
+      bool                    stopping_      = false;
+      std::thread             server_;
+    };
+
+    class CentralBatchClient final : public Evaluator {
+    public:
+      explicit CentralBatchClient(CentralBatcher &batcher) : batcher_(batcher) {}
+      void evaluate(std::span<const Board> boards, std::span<Evaluation> outputs, std::stop_token stop) override {
+        batcher_.evaluate(boards, outputs, stop);
+      }
+
+    private:
+      CentralBatcher &batcher_;
+    };
 
     class Engine {
     public:
@@ -621,6 +750,7 @@ namespace islay {
         std::uint64_t seed             = 20260909;
         std::uint32_t cache_mib        = 64;
         std::string   output_file      = "data.bin";
+        bool          allow_coreml     = true;
 
         std::string tok;
         while (is >> tok) {
@@ -669,6 +799,10 @@ namespace islay {
               out_ << "info error: invalid cache size (1..4096 MiB)\n";
               return;
             }
+          } else if (tok == "coreml") {
+            allow_coreml = true;
+          } else if (tok == "no-coreml" || tok == "cpu") {
+            allow_coreml = false;
           } else {
             try {
               std::size_t pos = 0;
@@ -699,14 +833,18 @@ namespace islay {
         config.seed             = seed;
         config.tree_bytes       = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
 
-        const bool per_thread_onnx = (neural_ != nullptr && !options_.eval_file.empty() &&
-                                      dynamic_cast<const NeuralEvaluator *>(neural_.get()) != nullptr);
+        const bool is_onnx = (neural_ != nullptr && !options_.eval_file.empty() &&
+                              dynamic_cast<const NeuralEvaluator *>(neural_.get()) != nullptr);
+        const bool use_coreml_batcher =
+                (is_onnx && allow_coreml && std::string_view(neural_backend()) == "onnx-coreml");
+        const bool per_thread_onnx = (is_onnx && !use_coreml_batcher);
 
         std::shared_ptr<Evaluator> eval_backend;
         if (neural_) {
           eval_backend = neural_;
           out_ << "info string datagen using trained evaluator: " << neural_->description()
-               << (per_thread_onnx ? " (per-thread onnx-cpu)" : "") << "\n";
+               << (use_coreml_batcher ? " (central CoreML batcher)" : (per_thread_onnx ? " (per-thread onnx-cpu)" : ""))
+               << "\n";
         } else {
           auto gen0_net = std::make_shared<NativeNeuralNet>();
           eval_backend  = std::make_shared<NativeNeuralEvaluator>(gen0_net, true);
@@ -740,13 +878,20 @@ namespace islay {
 
         std::vector<std::thread> workers;
         workers.reserve(threads);
-        SharedEvalCache shared_cache(static_cast<std::size_t>(cache_mib) * 1024 * 1024);
+        SharedEvalCache                 shared_cache(static_cast<std::size_t>(cache_mib) * 1024 * 1024);
+        std::unique_ptr<CentralBatcher> central_batcher;
+        if (use_coreml_batcher)
+          central_batcher = std::make_unique<CentralBatcher>(*eval_backend, kNeuralMaxBatch);
 
         for (std::uint32_t t = 0; t < threads; ++t) {
           workers.emplace_back([&]() {
-            std::unique_ptr<NeuralEvaluator> local_onnx;
-            Evaluator                       *thread_backend = eval_backend.get();
-            if (per_thread_onnx) {
+            std::unique_ptr<NeuralEvaluator>    local_onnx;
+            std::unique_ptr<CentralBatchClient> batch_client;
+            Evaluator                          *thread_backend = eval_backend.get();
+            if (central_batcher) {
+              batch_client   = std::make_unique<CentralBatchClient>(*central_batcher);
+              thread_backend = batch_client.get();
+            } else if (per_thread_onnx) {
               try {
                 local_onnx     = std::make_unique<NeuralEvaluator>(options_.eval_file, true, false);
                 thread_backend = local_onnx.get();

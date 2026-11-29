@@ -51,7 +51,9 @@ namespace islay {
     Index find_subtree(const std::vector<Node> &nodes, Index cur_idx, const Board &cur_board, const Board &target,
                        int depth_limit, bool is_root = true) {
       if (!is_root && cur_board == target)
-        return cur_idx;
+        return (nodes[cur_idx].state == State::Expanded && nodes[cur_idx].proven == Proven::Unknown)
+                       ? cur_idx
+                       : std::numeric_limits<Index>::max();
       if (depth_limit <= 0 || cur_idx >= nodes.size() || nodes[cur_idx].state != State::Expanded)
         return std::numeric_limits<Index>::max();
       const auto &cur_node = nodes[cur_idx];
@@ -61,7 +63,9 @@ namespace islay {
         const auto  action     = nodes[i].action;
         const Board next_board = action == PASS ? cur_board.passed() : cur_board.play(action);
         if (next_board == target)
-          return i;
+          return (nodes[i].state == State::Expanded && nodes[i].proven == Proven::Unknown)
+                         ? i
+                         : std::numeric_limits<Index>::max();
         if (depth_limit > 1) {
           const Index sub = find_subtree(nodes, i, next_board, target, depth_limit - 1, false);
           if (sub != std::numeric_limits<Index>::max())
@@ -143,6 +147,14 @@ namespace islay {
     return find_subtree(impl_->nodes, 0, impl_->root_board, target, 4) != kNone;
   }
 
+  std::uint64_t MctsTree::subtree_visits(const Board &target) const noexcept {
+    if (empty())
+      return 0;
+    constexpr Index kNone = std::numeric_limits<Index>::max();
+    const Index     idx   = find_subtree(impl_->nodes, 0, impl_->root_board, target, 4);
+    return (idx != kNone && idx < impl_->nodes.size()) ? impl_->nodes[idx].visits : 0;
+  }
+
   namespace {
 
     constexpr double kCpuctBase = 19652.0;
@@ -192,7 +204,7 @@ namespace islay {
               if (tree_ && tree_->can_reuse(board_)) {
                 constexpr Index kNone  = std::numeric_limits<Index>::max();
                 const Index target_idx = find_subtree(tree_->impl()->nodes, 0, tree_->impl()->root_board, board_, 4);
-                if (target_idx != kNone) {
+                if (target_idx != kNone && tree_->impl()->nodes[target_idx].state == State::Expanded) {
                   re_root_tree(tree_->impl()->nodes, target_idx);
                   nodes_ = std::move(tree_->impl()->nodes);
                   if (nodes_.capacity() < capacity)
@@ -314,7 +326,8 @@ namespace islay {
                   if (interrupted() || !simulate_batch(cur_batch))
                     break;
                   report_progress();
-                  if (check_early_cutoff(i + cur_batch))
+                  if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) ||
+                      check_early_cutoff(i + cur_batch))
                     break;
                 }
               } else {
@@ -323,7 +336,7 @@ namespace islay {
                     break;
                   if ((i & 127) == 127)
                     report_progress();
-                  if (check_early_cutoff(i + 1))
+                  if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) || check_early_cutoff(i + 1))
                     break;
                 }
               }
@@ -650,9 +663,9 @@ namespace islay {
       };
 
       bool simulate_batch(int b_size) {
-        std::array<PendingSim, 64> sims;
-        int                        active_sims   = 0;
-        std::size_t                pending_nodes = nodes_.size();
+        thread_local std::array<PendingSim, 64> sims;
+        int                                     active_sims   = 0;
+        std::size_t                             pending_nodes = nodes_.size();
 
         std::vector<Board> eval_boards;
         eval_boards.reserve(static_cast<std::size_t>(b_size));
@@ -661,12 +674,17 @@ namespace islay {
         for (int s = 0; s < b_size; ++s) {
           if (interrupted())
             break;
-          auto &sim     = sims[active_sims++];
-          sim.depth     = 0;
-          sim.path[0]   = 0;
-          sim.boards[0] = board_;
-          Board board   = board_;
-          Index index   = 0;
+          auto &sim       = sims[active_sims++];
+          sim.depth       = 0;
+          sim.path[0]     = 0;
+          sim.boards[0]   = board_;
+          sim.leaf_index  = 0;
+          sim.value       = 0;
+          sim.is_terminal = false;
+          sim.needs_eval  = false;
+          sim.eval_idx    = -1;
+          Board board     = board_;
+          Index index     = 0;
 
           while (nodes_[index].state == State::Expanded && (index == 0 || nodes_[index].proven == Proven::Unknown)) {
             if (sim.depth == kMctsMaxPly)

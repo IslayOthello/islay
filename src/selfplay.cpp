@@ -239,6 +239,7 @@ namespace islay {
     check_config(config);
     Random                    rng(selfplay_seed(config.seed, id));
     Board                     board = Board::start();
+    MctsTree                  tree;
     std::vector<ReplayRecord> records;
     records.reserve(64);
     while (!game_status(board).terminal()) {
@@ -247,6 +248,29 @@ namespace islay {
       const auto status      = game_status(board);
       const auto current_ply = static_cast<std::uint16_t>(records.size());
       const bool is_opening  = (current_ply < config.opening_plies);
+
+      const bool use_fast = (config.fast_simulations > 0 && !is_opening && rng.uniform() >= config.full_search_prob);
+      const std::uint32_t move_sims = use_fast ? config.fast_simulations : config.simulations;
+
+      ReplayRecord r;
+      r.game_id     = id;
+      r.board       = board;
+      r.legal       = status.moves;
+      r.pass        = status.forced_pass;
+      r.ply         = current_ply;
+      r.stm         = r.ply % 2;
+      r.temperature = r.ply < config.temperature_plies;
+
+      if (status.action_count() == 1) {
+        const Square only_move = status.forced_pass ? PASS : lsb(status.moves);
+        r.priors[only_move]    = 1.0f;
+        r.visits[only_move]    = move_sims;
+        r.action               = only_move;
+        if (!try_play(board, r.action, board))
+          throw std::logic_error("self-play selected illegal forced action");
+        records.push_back(r);
+        continue;
+      }
 
       RootExploration exploration;
       exploration.fraction                  = is_opening ? std::max(config.epsilon, 0.5) : config.epsilon;
@@ -262,29 +286,40 @@ namespace islay {
         throw std::runtime_error("invalid Dirichlet draw");
       for (int a = 0; a < kPolicySize; ++a)
         exploration.noise[a] = static_cast<float>(noise[a] / total);
-      const bool use_fast = (config.fast_simulations > 0 && !is_opening && rng.uniform() >= config.full_search_prob);
-      const std::uint32_t move_sims = use_fast ? config.fast_simulations : config.simulations;
 
-      MctsLimits limits;
-      limits.simulations = move_sims;
-      limits.batch_size  = config.batch_size;
-      limits.tree_bytes  = config.tree_bytes;
-      limits.exploration = &exploration;
-      limits.c_puct      = is_opening ? 2.5 : 1.5;
-      const auto result  = mcts_search(board, Rule::Othello, evaluator, limits);
-      if (result.reason != MctsStop::SimulationLimit || result.simulations != move_sims)
+      const std::uint64_t reused = tree.subtree_visits(board);
+      MctsLimits          limits;
+      limits.simulations    = (reused < move_sims) ? (move_sims - reused) : 0;
+      limits.batch_size     = config.batch_size;
+      limits.tree_bytes     = config.tree_bytes;
+      limits.exploration    = &exploration;
+      limits.c_puct         = is_opening ? 2.5 : 1.5;
+      limits.stop_on_proven = true;
+      const auto result     = mcts_search(board, Rule::Othello, evaluator, limits, {}, &tree);
+      if (result.reason != MctsStop::SimulationLimit)
         throw std::runtime_error("incomplete self-play search; increase tree budget");
-      ReplayRecord r;
-      r.game_id     = id;
-      r.board       = board;
-      r.legal       = status.moves;
-      r.pass        = status.forced_pass;
-      r.ply         = current_ply;
-      r.stm         = r.ply % 2;
-      r.temperature = r.ply < config.temperature_plies;
-      r.priors      = result.network_priors;
-      for (int i = 0; i < result.action_count; ++i)
-        r.visits[result.actions[i].action] = static_cast<std::uint32_t>(result.actions[i].visits);
+      r.priors = result.network_priors;
+      if (result.simulations <= move_sims) {
+        std::uint64_t sum_v = 0;
+        for (int i = 0; i < result.action_count; ++i) {
+          const auto v                       = static_cast<std::uint32_t>(result.actions[i].visits);
+          r.visits[result.actions[i].action] = v;
+          sum_v += v;
+        }
+        if (sum_v < move_sims)
+          r.visits[result.best_move] += static_cast<std::uint32_t>(move_sims - sum_v);
+      } else {
+        std::uint64_t assigned = 0;
+        const double  scale    = static_cast<double>(move_sims) / static_cast<double>(result.simulations);
+        for (int i = 0; i < result.action_count; ++i) {
+          const auto act = result.actions[i].action;
+          const auto v   = static_cast<std::uint32_t>(result.actions[i].visits * scale);
+          r.visits[act]  = v;
+          assigned += v;
+        }
+        if (assigned < move_sims)
+          r.visits[result.best_move] += static_cast<std::uint32_t>(move_sims - assigned);
+      }
       if (r.temperature) {
         if (is_opening && current_ply == 0) {
           // At ply 0, all 4 legal moves (d3, c4, f5, e6) are D4-symmetric official openings.
