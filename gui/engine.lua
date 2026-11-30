@@ -53,11 +53,7 @@ end
 
 local function find_eval_file()
   local candidates = {
-    "./wdl-gen5.onnx", "../wdl-gen5.onnx",
-    "./wdl-gen4.onnx", "../wdl-gen4.onnx",
-    "./wdl-gen3.onnx", "../wdl-gen3.onnx",
-    "./wdl-gen2.onnx", "../wdl-gen2.onnx",
-    "./wdl-gen1.onnx", "../wdl-gen1.onnx",
+    "./wdl-gen7.onnx", "../wdl-gen7.onnx",
   }
   for _, path in ipairs(candidates) do
     local f = io.open(path, "rb")
