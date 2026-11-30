@@ -47,9 +47,9 @@ namespace islay {
 
 #if defined(ISLAY_ONNX_ENABLED)
   struct NeuralEvaluator::Impl {
-    Ort::Env           env{ORT_LOGGING_LEVEL_ERROR, "islay"};
-    Ort::Session       session{nullptr};
-    Ort::MemoryInfo    memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::Env        env{ORT_LOGGING_LEVEL_ERROR, "islay"};
+    Ort::Session    session{nullptr};
+    Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
     Impl(const std::string &path, bool optimize, bool allow_coreml) {
       std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -73,12 +73,12 @@ namespace islay {
       if (allow_coreml) {
         const auto providers = Ort::GetAvailableProviders();
         if (std::find(providers.begin(), providers.end(), "CoreMLExecutionProvider") != providers.end()) {
-          options.AppendExecutionProvider("CoreML", {{"MLComputeUnits", "CPUAndGPU"}});
+          options.AppendExecutionProvider("CoreML", {{"MLComputeUnits", "ALL"}});
           backend = "onnx-coreml";
         }
       }
 #else
-      (void)allow_coreml;
+      (void) allow_coreml;
 #endif
       session = Ort::Session(env, data.data(), data.size(), options);
       if (session.GetInputCount() != 1 || session.GetOutputCount() != 3)
@@ -126,8 +126,7 @@ namespace islay {
 
   NeuralEvaluator::NeuralEvaluator(const std::string &path, bool optimize, bool allow_coreml) :
       impl_(std::make_unique<Impl>(path, optimize, allow_coreml)) {
-    if (impl_->metadata("islay.arch") != "b8c64-v2" ||
-        impl_->metadata("islay.encoding") != "relative-2x8x8-a1-v1" ||
+    if (impl_->metadata("islay.arch") != "b8c64-v2" || impl_->metadata("islay.encoding") != "relative-2x8x8-a1-v1" ||
         impl_->metadata("islay.policy") != "a1-h8-pass65-v1" ||
         impl_->metadata("islay.value") != "relative-wdl-margin-v2")
       throw std::runtime_error("unsupported neural architecture or encoding");
@@ -151,50 +150,63 @@ namespace islay {
       throw std::invalid_argument("neural batch must have matching spans and at most 128 boards");
     if (boards.empty() || stop.stop_requested())
       return;
+    const std::size_t n         = boards.size();
+    const bool        is_coreml = (impl_->backend == std::string_view("onnx-coreml"));
+    // CoreML ANE recompiles on each unseen batch shape; chunk into fixed kBatch=12 slices.
+    constexpr std::size_t           kCoremlChunk = 12;
     thread_local std::vector<float> input;
-    input.resize(boards.size() * kNeuralInputSize);
-    for (std::size_t i = 0; i < boards.size(); ++i)
-      encode_neural_board(
-              boards[i], std::span<float, kNeuralInputSize>(input.data() + i * kNeuralInputSize, kNeuralInputSize));
-    const std::array<std::int64_t, 4> shape{static_cast<std::int64_t>(boards.size()), 2, 8, 8};
-    auto input_tensor =
-            Ort::Value::CreateTensor<float>(impl_->memory, input.data(), input.size(), shape.data(), 4);
-    const char              *input_names[]  = {"board"};
-    const char              *output_names[] = {"policy_logits", "wdl", "margin"};
-    Ort::RunOptions          run;
-    const std::stop_callback cancel(stop, [&run]() noexcept {
-      // ORT explicitly permits terminating a Run from another thread.
-      auto *status = Ort::GetApi().RunOptionsSetTerminate(run);
-      if (status)
-        Ort::GetApi().ReleaseStatus(status);
-    });
-    try {
-      auto result = impl_->session.Run(run, input_names, &input_tensor, 1, output_names, 3);
+
+    for (std::size_t offset = 0; offset < n;) {
       if (stop.stop_requested())
         return;
-      if (result[0].GetTensorTypeAndShapeInfo().GetShape() !=
-                  std::vector<std::int64_t>{static_cast<std::int64_t>(boards.size()), 65} ||
-          result[1].GetTensorTypeAndShapeInfo().GetShape() !=
-                  std::vector<std::int64_t>{static_cast<std::int64_t>(boards.size()), 1} ||
-          result[2].GetTensorTypeAndShapeInfo().GetShape() !=
-                  std::vector<std::int64_t>{static_cast<std::int64_t>(boards.size()), 1})
-        throw std::runtime_error("neural runtime output shape mismatch");
-      const auto *policy = result[0].GetTensorData<float>();
-      const auto *wdl    = result[1].GetTensorData<float>();
-      const auto *margin = result[2].GetTensorData<float>();
-      for (std::size_t i = 0; i < boards.size(); ++i) {
-        if (!std::isfinite(wdl[i]) || std::abs(wdl[i]) > 1 || !std::isfinite(margin[i]) || std::abs(margin[i]) > 1 ||
-            !std::all_of(policy + i * 65, policy + (i + 1) * 65, [](float x) { return std::isfinite(x); }))
-          throw std::runtime_error("neural runtime returned non-finite logits or invalid value");
+      const std::size_t chunk_n    = is_coreml ? std::min(kCoremlChunk, n - offset) : n;
+      const std::size_t eval_batch = is_coreml ? kCoremlChunk : n;
+
+      input.assign(eval_batch * kNeuralInputSize, 0.0f);
+      for (std::size_t i = 0; i < chunk_n; ++i)
+        encode_neural_board(boards[offset + i],
+                            std::span<float, kNeuralInputSize>(input.data() + i * kNeuralInputSize, kNeuralInputSize));
+      const std::array<std::int64_t, 4> shape{static_cast<std::int64_t>(eval_batch), 2, 8, 8};
+      auto input_tensor = Ort::Value::CreateTensor<float>(impl_->memory, input.data(), input.size(), shape.data(), 4);
+      const char              *input_names[]  = {"board"};
+      const char              *output_names[] = {"policy_logits", "wdl", "margin"};
+      Ort::RunOptions          run;
+      const std::stop_callback cancel(stop, [&run]() noexcept {
+        // ORT explicitly permits terminating a Run from another thread.
+        auto *status = Ort::GetApi().RunOptionsSetTerminate(run);
+        if (status)
+          Ort::GetApi().ReleaseStatus(status);
+      });
+      try {
+        auto result = impl_->session.Run(run, input_names, &input_tensor, 1, output_names, 3);
+        if (stop.stop_requested())
+          return;
+        if (result[0].GetTensorTypeAndShapeInfo().GetShape() !=
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(eval_batch), 65} ||
+            result[1].GetTensorTypeAndShapeInfo().GetShape() !=
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(eval_batch), 1} ||
+            result[2].GetTensorTypeAndShapeInfo().GetShape() !=
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(eval_batch), 1})
+          throw std::runtime_error("neural runtime output shape mismatch");
+        const auto *policy = result[0].GetTensorData<float>();
+        const auto *wdl    = result[1].GetTensorData<float>();
+        const auto *margin = result[2].GetTensorData<float>();
+        for (std::size_t i = 0; i < chunk_n; ++i) {
+          if (!std::isfinite(wdl[i]) || std::abs(wdl[i]) > 1 || !std::isfinite(margin[i]) || std::abs(margin[i]) > 1 ||
+              !std::all_of(policy + i * 65, policy + (i + 1) * 65, [](float x) { return std::isfinite(x); }))
+            throw std::runtime_error("neural runtime returned non-finite logits or invalid value");
+        }
+        for (std::size_t i = 0; i < chunk_n; ++i) {
+          std::copy_n(policy + i * 65, 65, outputs[offset + i].logits.begin());
+          outputs[offset + i].value  = wdl[i];
+          outputs[offset + i].margin = margin[i];
+        }
+      } catch (const Ort::Exception &) {
+        if (!stop.stop_requested())
+          throw;
+        return;
       }
-      for (std::size_t i = 0; i < boards.size(); ++i) {
-        std::copy_n(policy + i * 65, 65, outputs[i].logits.begin());
-        outputs[i].value  = wdl[i];
-        outputs[i].margin = margin[i];
-      }
-    } catch (const Ort::Exception &) {
-      if (!stop.stop_requested())
-        throw;
+      offset += chunk_n;
     }
   }
 #else
