@@ -8,8 +8,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -86,6 +88,51 @@ namespace islay {
       const int secs = static_cast<int>(seconds) % 60;
       return std::to_string(mins) + "m " + std::to_string(secs) + "s";
     }
+
+    volatile std::sig_atomic_t g_datagen_interrupted = 0;
+
+    void handle_datagen_sigint(int) noexcept {
+      g_datagen_interrupted = 1;
+#ifdef _WIN32
+      std::signal(SIGINT, SIG_DFL);
+#endif
+    }
+
+    class ScopedDatagenSigint {
+    public:
+      ScopedDatagenSigint() noexcept {
+        g_datagen_interrupted = 0;
+#ifdef _WIN32
+        prev_ = std::signal(SIGINT, handle_datagen_sigint);
+#else
+        struct sigaction sa{};
+        sa.sa_handler = handle_datagen_sigint;
+        sigemptyset(&sa.sa_mask);
+        // Pause cleanly between games on first Ctrl+C; let a second Ctrl+C terminate immediately.
+        sa.sa_flags = SA_RESETHAND;
+        if (sigaction(SIGINT, &sa, &prev_) == 0)
+          installed_ = true;
+#endif
+      }
+      ~ScopedDatagenSigint() {
+#ifdef _WIN32
+        std::signal(SIGINT, prev_);
+#else
+        if (installed_)
+          sigaction(SIGINT, &prev_, nullptr);
+#endif
+      }
+      ScopedDatagenSigint(const ScopedDatagenSigint &)            = delete;
+      ScopedDatagenSigint &operator=(const ScopedDatagenSigint &) = delete;
+
+    private:
+#ifdef _WIN32
+      void (*prev_)(int) = SIG_DFL;
+#else
+      struct sigaction prev_{};
+      bool             installed_ = false;
+#endif
+    };
 
     class CentralBatcher {
     public:
@@ -751,6 +798,7 @@ namespace islay {
         std::uint32_t cache_mib        = 64;
         std::string   output_file      = "data.bin";
         bool          allow_coreml     = true;
+        bool          resume           = false;
 
         std::string tok;
         while (is >> tok) {
@@ -803,6 +851,8 @@ namespace islay {
             allow_coreml = true;
           } else if (tok == "no-coreml" || tok == "cpu") {
             allow_coreml = false;
+          } else if (tok == "resume") {
+            resume = true;
           } else {
             try {
               std::size_t pos = 0;
@@ -833,6 +883,41 @@ namespace islay {
         config.seed             = seed;
         config.tree_bytes       = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
 
+        ReplayResumeInfo resume_info;
+        if (resume) {
+          try {
+            resume_info = inspect_replay_file(output_file);
+          } catch (const std::exception &e) {
+            out_ << "info error: cannot resume '" << output_file << "': " << e.what() << "\n";
+            return;
+          }
+          if (resume_info.truncated_bytes > 0) {
+            std::error_code ec;
+            std::filesystem::resize_file(output_file, resume_info.valid_bytes, ec);
+            if (ec) {
+              out_ << "info error: cannot trim incomplete trailing bytes from '" << output_file << "': " << ec.message()
+                   << "\n";
+              return;
+            }
+          }
+          if (resume_info.complete_games > 0 || resume_info.truncated_bytes > 0) {
+            out_ << "info string datagen resume: verified " << resume_info.complete_games << " games ("
+                 << grouped_count(std::to_string(resume_info.complete_samples)) << " samples) in '" << output_file
+                 << "'";
+            if (resume_info.truncated_bytes > 0)
+              out_ << " (trimmed " << resume_info.truncated_bytes << " incomplete trailing bytes)";
+            out_ << "\n";
+          } else {
+            out_ << "info string datagen resume: '" << output_file << "' has no existing games; starting from 0\n";
+          }
+          if (resume_info.complete_games >= games) {
+            out_ << "info string datagen complete (already up to date): " << resume_info.complete_games << "/" << games
+                 << " games | " << grouped_count(std::to_string(resume_info.complete_samples)) << " samples -> "
+                 << output_file << "\n";
+            return;
+          }
+        }
+
         const bool is_onnx = (neural_ != nullptr && !options_.eval_file.empty() &&
                               dynamic_cast<const NeuralEvaluator *>(neural_.get()) != nullptr);
         const bool use_coreml_batcher =
@@ -851,30 +936,40 @@ namespace islay {
           out_ << "info string datagen using gen-0 evaluator (random initialization)\n";
         }
 
-        out_ << "info string datagen starting: games=" << games << " sims=" << sims << " fast_sims=" << fast_sims
-             << " full_prob=" << full_search_prob << " threads=" << threads << " batch=" << batch_size
-             << " cache=" << cache_mib << " MiB output=" << output_file << "\n";
+        const std::uint64_t resumed_games   = resume_info.complete_games;
+        const std::uint64_t resumed_samples = resume_info.complete_samples;
+        const std::uint64_t remaining_games = games - resumed_games;
+
+        out_ << "info string datagen starting: games=" << games
+             << (resumed_games > 0 ? " (resume from " + std::to_string(resumed_games) + ")" : "") << " sims=" << sims
+             << " fast_sims=" << fast_sims << " full_prob=" << full_search_prob << " threads=" << threads
+             << " batch=" << batch_size << " cache=" << cache_mib << " MiB output=" << output_file << "\n";
         flush_output();
 
-        std::ofstream out_file(output_file, std::ios::binary | std::ios::trunc);
+        const auto open_mode =
+                std::ios::binary | ((resume && resume_info.valid_bytes > 0) ? std::ios::app : std::ios::trunc);
+        std::ofstream out_file(output_file, open_mode);
         if (!out_file) {
           out_ << "info error: cannot open output file '" << output_file << "'\n";
           return;
         }
 
+        ScopedDatagenSigint                                sigint_guard;
         std::mutex                                         file_mutex;
-        std::atomic<std::uint64_t>                         game_counter{0};
-        std::atomic<std::uint64_t>                         total_samples{0};
+        std::atomic<bool>                                  stop_workers{false};
+        std::atomic<std::uint64_t>                         game_counter{resumed_games};
+        std::atomic<std::uint64_t>                         total_samples{resumed_samples};
         std::atomic<std::uint64_t>                         cache_hits{0};
         std::atomic<std::uint64_t>                         cache_misses{0};
-        std::uint64_t                                      next_game_to_write = 0;
+        std::uint64_t                                      next_game_to_write = resumed_games;
         std::map<std::uint64_t, std::vector<ReplayRecord>> pending;
         const auto                                         start_time      = Clock::now();
         auto                                               last_print_time = start_time;
 
-        const std::uint64_t print_interval = (games <= 20)    ? 1
-                                             : (games <= 100) ? 5
-                                                              : std::max<std::uint64_t>(10, games / 50);
+        const std::uint64_t print_interval = (remaining_games <= 20) ? 1
+                                             : (remaining_games <= 100)
+                                                     ? 5
+                                                     : std::max<std::uint64_t>(10, remaining_games / 50);
 
         std::vector<std::thread> workers;
         workers.reserve(threads);
@@ -900,7 +995,7 @@ namespace islay {
               }
             }
             SharedCachedEvaluator cached(*thread_backend, shared_cache);
-            while (true) {
+            while (!g_datagen_interrupted && !stop_workers.load(std::memory_order_relaxed)) {
               const std::uint64_t g = game_counter.fetch_add(1);
               if (g >= games)
                 break;
@@ -909,32 +1004,37 @@ namespace islay {
               try {
                 records = selfplay_game(g, cached, config);
               } catch (const std::exception &e) {
+                stop_workers.store(true, std::memory_order_relaxed);
                 const std::lock_guard lock(output_mutex_);
                 std::cout << "info string datagen game " << g << " error: " << e.what() << "\n" << std::flush;
-                continue;
+                break;
               }
 
               {
                 std::lock_guard lock(file_mutex);
                 pending.emplace(g, std::move(records));
+                bool wrote_any = false;
                 while (!pending.empty() && pending.begin()->first == next_game_to_write) {
                   auto it = pending.begin();
                   for (const auto &r: it->second)
                     write_replay_record(out_file, r);
+                  wrote_any = true;
                   total_samples.fetch_add(it->second.size());
                   pending.erase(it);
                   ++next_game_to_write;
 
-                  const bool should_print = (next_game_to_write == 1) || (next_game_to_write == games) ||
-                                            (next_game_to_write % print_interval == 0) ||
-                                            (us_since(last_print_time) >= 1'000'000);
+                  const auto session_games = next_game_to_write - resumed_games;
+                  const bool should_print  = (session_games == 1) || (next_game_to_write == games) ||
+                                             (session_games % print_interval == 0) ||
+                                             (us_since(last_print_time) >= 1'000'000);
 
                   if (should_print) {
-                    last_print_time         = Clock::now();
-                    const double elapsed_us = us_since(start_time);
-                    const double elapsed_s  = elapsed_us / 1e6;
-                    const double gps        = elapsed_us > 0 ? next_game_to_write * 1e6 / elapsed_us : 0.0;
-                    const double sps        = elapsed_us > 0 ? total_samples.load() * 1e6 / elapsed_us : 0.0;
+                    last_print_time            = Clock::now();
+                    const auto   session_samps = total_samples.load() - resumed_samples;
+                    const double elapsed_us    = us_since(start_time);
+                    const double elapsed_s     = elapsed_us / 1e6;
+                    const double gps           = elapsed_us > 0 ? session_games * 1e6 / elapsed_us : 0.0;
+                    const double sps           = elapsed_us > 0 ? session_samps * 1e6 / elapsed_us : 0.0;
                     const double pct   = 100.0 * static_cast<double>(next_game_to_write) / static_cast<double>(games);
                     const double eta_s = gps > 0 ? (games - next_game_to_write) / gps : 0.0;
 
@@ -949,7 +1049,7 @@ namespace islay {
                               << std::flush;
                   }
                 }
-                if (next_game_to_write == games || (next_game_to_write & 15) == 0)
+                if (wrote_any)
                   out_file.flush();
               }
             }
@@ -959,25 +1059,39 @@ namespace islay {
         for (auto &w: workers)
           w.join();
         out_file.flush();
+        out_file.close();
 
         cache_hits.store(shared_cache.hits.load(std::memory_order_relaxed));
         cache_misses.store(shared_cache.misses.load(std::memory_order_relaxed));
 
-        const double elapsed_us = us_since(start_time);
-        const double elapsed_s  = elapsed_us / 1e6;
-        const double gps        = elapsed_us > 0 ? next_game_to_write * 1e6 / elapsed_us : 0.0;
+        const auto   session_games   = next_game_to_write - resumed_games;
+        const auto   session_samples = total_samples.load() - resumed_samples;
+        const double elapsed_us      = us_since(start_time);
+        const double elapsed_s       = elapsed_us / 1e6;
+        const double gps             = elapsed_us > 0 ? session_games * 1e6 / elapsed_us : 0.0;
         const double avg_plies =
                 next_game_to_write > 0 ? static_cast<double>(total_samples.load()) / next_game_to_write : 0.0;
+        const double pct      = 100.0 * static_cast<double>(next_game_to_write) / static_cast<double>(games);
         const auto   hits     = cache_hits.load();
         const auto   misses   = cache_misses.load();
         const auto   probes   = hits + misses;
         const double hit_rate = probes ? 100.0 * static_cast<double>(hits) / static_cast<double>(probes) : 0.0;
 
-        out_ << "info string datagen complete: " << next_game_to_write << "/" << games << " games (100.0%) | "
-             << grouped_count(std::to_string(total_samples.load())) << " samples (avg " << std::fixed
-             << std::setprecision(1) << avg_plies << " moves/game) | " << std::setprecision(1) << gps << " games/s | "
-             << "cache: " << hits << " hits, " << misses << " misses (" << hit_rate
-             << "%) | time: " << format_duration(elapsed_s) << " -> " << output_file << "\n";
+        if (next_game_to_write == games) {
+          out_ << "info string datagen complete: " << next_game_to_write << "/" << games << " games (100.0%) | "
+               << grouped_count(std::to_string(total_samples.load())) << " samples (avg " << std::fixed
+               << std::setprecision(1) << avg_plies << " moves/game) | " << std::setprecision(1) << gps
+               << " games/s | cache: " << hits << " hits, " << misses << " misses (" << hit_rate
+               << "%) | time: " << format_duration(elapsed_s) << " -> " << output_file << "\n";
+        } else {
+          out_ << "info string datagen interrupted: saved " << next_game_to_write << "/" << games << " games ("
+               << std::fixed << std::setprecision(1) << pct << "%) | "
+               << grouped_count(std::to_string(total_samples.load())) << " samples (+" << session_games << " games, +"
+               << grouped_count(std::to_string(session_samples)) << " samples) | " << std::setprecision(1) << gps
+               << " games/s | cache: " << hits << " hits, " << misses << " misses (" << hit_rate
+               << "%) | time: " << format_duration(elapsed_s) << " -> " << output_file
+               << " (run again with 'resume' to continue)\n";
+        }
       }
 
       void cmd_train(std::istringstream &is) {

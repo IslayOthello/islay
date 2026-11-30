@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <istream>
 #include <limits>
 #include <ostream>
@@ -58,20 +60,38 @@ namespace islay {
     }
 
     template<class T>
-    void put(std::ostream &out, T value) {
+    void put_le(std::uint8_t *&dst, T value) noexcept {
       for (std::size_t i = 0; i < sizeof(T); ++i)
-        out.put(static_cast<char>((value >> (8 * i)) & 255));
+        *dst++ = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu);
     }
+
     template<class T>
-    T get(std::istream &in) {
+    T get_le(const std::uint8_t *&src) noexcept {
       T result = 0;
-      for (std::size_t i = 0; i < sizeof(T); ++i) {
-        const int ch = in.get();
-        if (ch == std::char_traits<char>::eof())
-          throw std::runtime_error("truncated replay record");
-        result |= static_cast<T>(ch) << (8 * i);
-      }
+      for (std::size_t i = 0; i < sizeof(T); ++i)
+        result |= static_cast<T>(*src++) << (8 * i);
       return result;
+    }
+
+    void decode_replay_record(const std::uint8_t *src, ReplayRecord &r) {
+      r.game_id        = get_le<std::uint64_t>(src);
+      r.board.player   = get_le<std::uint64_t>(src);
+      r.board.opponent = get_le<std::uint64_t>(src);
+      r.legal          = get_le<std::uint64_t>(src);
+      for (auto &v: r.visits)
+        v = get_le<std::uint32_t>(src);
+      for (auto &p: r.priors)
+        p = std::bit_cast<float>(get_le<std::uint32_t>(src));
+      r.ply          = get_le<std::uint16_t>(src);
+      r.action       = *src++;
+      r.stm          = *src++;
+      r.outcome      = std::bit_cast<std::int8_t>(*src++);
+      r.temperature  = *src++;
+      r.pass         = *src++;
+      r.value_format = *src++;
+      if (r.value_format > 1 || (r.value_format == 0 && std::abs(static_cast<int>(r.outcome)) > 1) ||
+          (r.value_format == 1 && r.outcome == std::numeric_limits<std::int8_t>::min()))
+        throw std::runtime_error("unknown replay flags");
     }
   } // namespace
 
@@ -391,18 +411,20 @@ namespace islay {
     return records;
   }
 
-  void validate_replay_game(std::span<const ReplayRecord> records, const SelfplayConfig &config) {
-    check_config(config);
+  bool validate_replay_game_prefix(std::span<const ReplayRecord> records) {
     if (records.empty() || records.size() > kMctsMaxPly)
       throw std::runtime_error("invalid replay game length");
-    Board board = Board::start();
+    Board board     = Board::start();
+    bool  seen_cold = false;
     for (std::size_t i = 0; i < records.size(); ++i) {
       const auto &r      = records[i];
       const auto  status = game_status(board);
       if (r.game_id != records[0].game_id || r.ply != i || r.stm != i % 2 || r.board != board ||
-          r.legal != status.moves || r.pass != status.forced_pass || r.temperature != (i < config.temperature_plies) ||
-          status.terminal() || !status.legal(r.action))
+          r.legal != status.moves || r.pass != status.forced_pass || r.temperature > 1 ||
+          (seen_cold && r.temperature != 0) || status.terminal() || !status.legal(r.action))
         throw std::runtime_error("replay board/action/header mismatch");
+      if (r.temperature == 0)
+        seen_cold = true;
       std::uint64_t visits = 0;
       double        priors = 0;
       for (int a = 0; a < kPolicySize; ++a) {
@@ -412,28 +434,44 @@ namespace islay {
         visits += r.visits[a];
         priors += r.priors[a];
       }
-      const bool valid_visits =
-              (visits == config.simulations) || (config.fast_simulations > 0 && visits == config.fast_simulations);
-      if (!valid_visits || std::abs(priors - 1) > 1e-5 || !r.visits[r.action] ||
+      if (visits == 0 || std::abs(priors - 1) > 1e-5 || !r.visits[r.action] ||
           (!r.temperature && r.action != std::max_element(r.visits.begin(), r.visits.end()) - r.visits.begin()))
         throw std::runtime_error("replay visits/target mismatch");
+      if (r.value_format > 1 || (r.value_format == 0 && std::abs(static_cast<int>(r.outcome)) > 1) ||
+          (r.value_format == 1 && r.outcome == std::numeric_limits<std::int8_t>::min()))
+        throw std::runtime_error("replay has unknown value target format");
       if (!try_play(board, r.action, board))
         throw std::runtime_error("replay illegal transition");
     }
     const auto status = game_status(board);
     if (!status.terminal())
-      throw std::runtime_error("truncated game is not training data");
+      return false;
     const int final_margin  = popcount(board.player) - popcount(board.opponent);
     const int black_margin  = records.size() % 2 ? -final_margin : final_margin;
     const int black_outcome = status.value * (records.size() % 2 ? -1 : 1);
     for (const auto &r: records) {
-      if (r.value_format > 1)
-        throw std::runtime_error("replay has unknown value target format");
       const int  mover_outcome = r.stm ? -black_outcome : black_outcome;
       const int  mover_margin  = r.stm ? -black_margin : black_margin;
       const auto expected      = r.value_format == 0 ? mover_outcome : encode_margin_target(mover_margin);
       if (r.outcome != expected)
         throw std::runtime_error("replay outcome perspective mismatch");
+    }
+    return true;
+  }
+
+  void validate_replay_game(std::span<const ReplayRecord> records, const SelfplayConfig &config) {
+    check_config(config);
+    if (!validate_replay_game_prefix(records))
+      throw std::runtime_error("truncated game is not training data");
+    for (std::size_t i = 0; i < records.size(); ++i) {
+      const auto   &r      = records[i];
+      std::uint64_t visits = 0;
+      for (int a = 0; a < kPolicySize; ++a)
+        visits += r.visits[a];
+      const bool valid_visits =
+              (visits == config.simulations) || (config.fast_simulations > 0 && visits == config.fast_simulations);
+      if (r.temperature != (i < config.temperature_plies) || !valid_visits)
+        throw std::runtime_error("replay visits/target mismatch");
     }
   }
 
@@ -453,21 +491,24 @@ namespace islay {
   }
 
   void write_replay_record(std::ostream &out, const ReplayRecord &r) {
-    put(out, r.game_id);
-    put(out, r.board.player);
-    put(out, r.board.opponent);
-    put(out, r.legal);
+    std::array<std::uint8_t, kReplayRecordBytes> raw;
+    std::uint8_t                                *dst = raw.data();
+    put_le(dst, r.game_id);
+    put_le(dst, r.board.player);
+    put_le(dst, r.board.opponent);
+    put_le(dst, r.legal);
     for (auto v: r.visits)
-      put(out, v);
+      put_le(dst, v);
     for (auto p: r.priors)
-      put(out, std::bit_cast<std::uint32_t>(p));
-    put(out, r.ply);
-    out.put(r.action);
-    out.put(r.stm);
-    out.put(static_cast<char>(r.outcome));
-    out.put(r.temperature);
-    out.put(r.pass);
-    out.put(static_cast<char>(r.value_format));
+      put_le(dst, std::bit_cast<std::uint32_t>(p));
+    put_le(dst, r.ply);
+    *dst++ = r.action;
+    *dst++ = r.stm;
+    *dst++ = static_cast<std::uint8_t>(r.outcome);
+    *dst++ = r.temperature;
+    *dst++ = r.pass;
+    *dst++ = r.value_format;
+    out.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
     if (!out)
       throw std::runtime_error("replay write failed");
   }
@@ -478,25 +519,82 @@ namespace islay {
         throw std::runtime_error("replay read failed");
       return false;
     }
-    r.game_id        = get<std::uint64_t>(in);
-    r.board.player   = get<std::uint64_t>(in);
-    r.board.opponent = get<std::uint64_t>(in);
-    r.legal          = get<std::uint64_t>(in);
-    for (auto &v: r.visits)
-      v = get<std::uint32_t>(in);
-    for (auto &p: r.priors)
-      p = std::bit_cast<float>(get<std::uint32_t>(in));
-    r.ply          = get<std::uint16_t>(in);
-    r.action       = get<std::uint8_t>(in);
-    r.stm          = get<std::uint8_t>(in);
-    r.outcome      = std::bit_cast<std::int8_t>(get<std::uint8_t>(in));
-    r.temperature  = get<std::uint8_t>(in);
-    r.pass         = get<std::uint8_t>(in);
-    r.value_format = get<std::uint8_t>(in);
-    if (r.value_format > 1 || (r.value_format == 0 && std::abs(static_cast<int>(r.outcome)) > 1) ||
-        (r.value_format == 1 && r.outcome == std::numeric_limits<std::int8_t>::min()))
-      throw std::runtime_error("unknown replay flags");
+    std::array<std::uint8_t, kReplayRecordBytes> raw;
+    in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    if (in.gcount() != static_cast<std::streamsize>(raw.size())) {
+      if (in.bad())
+        throw std::runtime_error("replay read failed");
+      throw std::runtime_error("truncated replay record");
+    }
+    decode_replay_record(raw.data(), r);
     return true;
+  }
+
+  ReplayResumeInfo inspect_replay_file(const std::string &path) {
+    ReplayResumeInfo info;
+    std::error_code  ec;
+    if (!std::filesystem::exists(path, ec)) {
+      if (ec)
+        throw std::runtime_error("cannot stat replay file '" + path + "': " + ec.message());
+      return info;
+    }
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+      throw std::runtime_error("replay path '" + path + "' is not a regular file");
+    const std::uint64_t file_size = std::filesystem::file_size(path, ec);
+    if (ec)
+      throw std::runtime_error("cannot inspect size of '" + path + "': " + ec.message());
+    if (file_size == 0)
+      return info;
+    if (file_size < kReplayRecordBytes)
+      throw std::runtime_error("replay file '" + path + "' is smaller than one record");
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+      throw std::runtime_error("cannot open replay file '" + path + "'");
+
+    std::vector<std::uint8_t> chunk(256 * kReplayRecordBytes);
+    std::vector<ReplayRecord> cur_game;
+    cur_game.reserve(kMctsMaxPly);
+    std::uint64_t offset = 0;
+
+    while (offset < file_size) {
+      const std::uint64_t remaining = file_size - offset;
+      if (remaining < kReplayRecordBytes)
+        break;
+      const std::uint64_t full_records = std::min<std::uint64_t>(256, remaining / kReplayRecordBytes);
+      const std::size_t   to_read      = static_cast<std::size_t>(full_records * kReplayRecordBytes);
+      file.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(to_read));
+      if (file.gcount() != static_cast<std::streamsize>(to_read) || !file)
+        throw std::runtime_error("failed reading replay file '" + path + "'");
+      offset += to_read;
+
+      for (std::uint64_t idx = 0; idx < full_records; ++idx) {
+        ReplayRecord rec;
+        decode_replay_record(chunk.data() + idx * kReplayRecordBytes, rec);
+        if (!cur_game.empty() && rec.game_id != cur_game[0].game_id) {
+          if (!validate_replay_game_prefix(cur_game))
+            throw std::runtime_error("incomplete game before next game_id in '" + path + "'");
+          ++info.complete_games;
+          info.complete_samples += cur_game.size();
+          info.valid_bytes += cur_game.size() * kReplayRecordBytes;
+          cur_game.clear();
+        }
+        if (cur_game.empty() && rec.game_id != info.complete_games)
+          throw std::runtime_error("noncontiguous game_id in '" + path + "' (expected " +
+                                   std::to_string(info.complete_games) + ", got " + std::to_string(rec.game_id) + ")");
+        if (cur_game.size() >= kMctsMaxPly)
+          throw std::runtime_error("oversized replay game in '" + path + "'");
+        cur_game.push_back(rec);
+      }
+    }
+
+    if (!cur_game.empty() && validate_replay_game_prefix(cur_game)) {
+      ++info.complete_games;
+      info.complete_samples += cur_game.size();
+      info.valid_bytes += cur_game.size() * kReplayRecordBytes;
+    }
+    info.truncated_bytes = file_size - info.valid_bytes;
+    return info;
   }
 
   bool selfplay_selftest() {
@@ -613,6 +711,78 @@ namespace islay {
         return false;
       if (selfplay_seed(42, 0) == selfplay_seed(42, 1))
         return false;
+
+      // Resume inspection & trailing partial-write recovery self-test
+      {
+        const auto tmp_path = std::filesystem::temp_directory_path() / "islay_resume_selftest.bin";
+        struct TempCleanup {
+          std::filesystem::path p;
+          ~TempCleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+          }
+        } cleanup{tmp_path};
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+
+        const auto empty_info = inspect_replay_file(tmp_path.string());
+        if (empty_info.complete_games || empty_info.complete_samples || empty_info.valid_bytes ||
+            empty_info.truncated_bytes)
+          return false;
+
+        std::uint64_t expected_samples = 0;
+        {
+          std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+          for (std::uint64_t id = 0; id < 3; ++id) {
+            const auto g = selfplay_game(id, fake, config);
+            expected_samples += g.size();
+            for (const auto &rec: g)
+              write_replay_record(out, rec);
+          }
+        }
+        const std::uint64_t clean_bytes = expected_samples * kReplayRecordBytes;
+        const auto          clean_info  = inspect_replay_file(tmp_path.string());
+        if (clean_info.complete_games != 3 || clean_info.complete_samples != expected_samples ||
+            clean_info.valid_bytes != clean_bytes || clean_info.truncated_bytes != 0)
+          return false;
+
+        // Append an incomplete prefix of game 3 plus partial record tail
+        const auto partial_game = selfplay_game(3, fake, config);
+        if (partial_game.size() < 4)
+          return false;
+        const std::uint64_t extra_bytes = 3 * kReplayRecordBytes + 117;
+        {
+          std::ofstream out(tmp_path, std::ios::binary | std::ios::app);
+          for (std::size_t i = 0; i < 3; ++i)
+            write_replay_record(out, partial_game[i]);
+          std::array<char, 117> junk{};
+          out.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        }
+        const auto partial_info = inspect_replay_file(tmp_path.string());
+        if (partial_info.complete_games != 3 || partial_info.complete_samples != expected_samples ||
+            partial_info.valid_bytes != clean_bytes || partial_info.truncated_bytes != extra_bytes)
+          return false;
+
+        // Noncontiguous game_id gap must be rejected
+        std::filesystem::resize_file(tmp_path, clean_bytes, ec);
+        if (ec)
+          return false;
+        {
+          std::ofstream out(tmp_path, std::ios::binary | std::ios::app);
+          const auto    skipped = selfplay_game(5, fake, config);
+          for (const auto &rec: skipped)
+            write_replay_record(out, rec);
+        }
+        bool gap_rejected = false;
+        try {
+          (void) inspect_replay_file(tmp_path.string());
+        } catch (const std::runtime_error &) {
+          gap_rejected = true;
+        }
+        if (!gap_rejected)
+          return false;
+      }
+
       return true;
     } catch (...) {
       return false;

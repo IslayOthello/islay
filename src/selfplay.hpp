@@ -4,6 +4,7 @@
 #include <atomic>
 #include <iosfwd>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "mcts.hpp"
@@ -82,13 +83,23 @@ namespace islay {
     SharedEvalCache &cache_;
   };
 
+  struct ReplayResumeInfo {
+    std::uint64_t complete_games   = 0;
+    std::uint64_t complete_samples = 0;
+    std::uint64_t valid_bytes      = 0;
+    std::uint64_t truncated_bytes  = 0;
+  };
+
   [[nodiscard]] std::uint64_t             selfplay_seed(std::uint64_t master, std::uint64_t game_id) noexcept;
   [[nodiscard]] std::vector<ReplayRecord> selfplay_game(std::uint64_t id, Evaluator &, const SelfplayConfig &);
-  void                                    validate_replay_game(std::span<const ReplayRecord>, const SelfplayConfig &);
-  [[nodiscard]] float                     replay_wdl_target(const ReplayRecord &) noexcept;
-  [[nodiscard]] float                     replay_margin_target(const ReplayRecord &) noexcept;
-  [[nodiscard]] inline float replay_value_target(const ReplayRecord &r) noexcept { return replay_wdl_target(r); }
-  void                       write_replay_record(std::ostream &, const ReplayRecord &);
+  // Returns true if records form a complete verified game, false if a valid incomplete prefix; throws on corruption.
+  [[nodiscard]] bool             validate_replay_game_prefix(std::span<const ReplayRecord>);
+  void                           validate_replay_game(std::span<const ReplayRecord>, const SelfplayConfig &);
+  [[nodiscard]] ReplayResumeInfo inspect_replay_file(const std::string &path);
+  [[nodiscard]] float            replay_wdl_target(const ReplayRecord &) noexcept;
+  [[nodiscard]] float            replay_margin_target(const ReplayRecord &) noexcept;
+  [[nodiscard]] inline float     replay_value_target(const ReplayRecord &r) noexcept { return replay_wdl_target(r); }
+  void                           write_replay_record(std::ostream &, const ReplayRecord &);
   // Clean EOF returns false; partial/truncated records throw.
   bool               read_replay_record(std::istream &, ReplayRecord &);
   [[nodiscard]] bool selfplay_selftest();

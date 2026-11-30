@@ -92,20 +92,22 @@ End-of-file has the same effect. To obtain a result before exiting, send `stop` 
 Synchronous self-play data generation command for neural network training:
 
 ```text
-datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [batch <N>] [output <path>] [threads <T>] [seed <S>] [cache <MiB>]
+datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [batch <N>] [output <path>] [threads <T>] [seed <S>] [cache <MiB>] [coreml|no-coreml] [resume]
 ```
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `games` | integer | `10` | Number of self-play games to generate |
+| `games` | integer | `10` | Target total number of self-play games in `output` |
 | `sims` | integer | `64` | MCTS simulations per move |
 | `output` | string | `data.bin` | Output path for binary replay records (560 bytes/sample) |
-| `batch` | integer | `8` | MCTS leaves evaluated together (`1` to `64`); use `1` for the previous sequential search |
-| `threads` | integer | `1` | Number of parallel worker threads |
+| `batch` | integer | `16` | MCTS leaves evaluated together (`1` to `64`); use `1` for the previous sequential search |
+| `threads` | integer | hardware cores | Number of parallel worker threads |
 | `seed` | integer | `20260909` | Base seed for Dirichlet exploration and action sampling |
-| `cache` | integer | `16` | Per-worker evaluator cache size in MiB (`1` to `4096`) |
+| `cache` | integer | `64` | Shared evaluator cache size in MiB (`1` to `4096`) |
+| `coreml` / `no-coreml` | flag | `coreml` | Enable central CoreML batching vs per-thread ONNX CPU execution |
+| `resume` | flag | off | Validate existing contiguous games in `output`, trim any trailing incomplete game/bytes, and append remaining games up to `games` |
 
-Positional games count is also accepted (e.g. `datagen 50`). If a neural network is loaded (`EvalFile`), `datagen` uses that model. If no model is loaded (`EvalFile` is `<empty>`), `datagen` runs generation 0 with a randomly initialized native network. Batched MCTS reduces inference calls but changes leaf selection versus `batch 1`; set `batch 1` to preserve the sequential search behavior. Games in the output file are guaranteed to be contiguous and verified.
+Positional games count is also accepted (e.g. `datagen 50`). If a neural network is loaded (`EvalFile`), `datagen` uses that model. If no model is loaded (`EvalFile` is `<empty>`), `datagen` runs generation 0 with a randomly initialized native network. Batched MCTS reduces inference calls but changes leaf selection versus `batch 1`; set `batch 1` to preserve the sequential search behavior. Games in the output file are guaranteed to be contiguous and verified. On first `Ctrl+C` (`SIGINT`), active workers finish in-flight games, flush all contiguous data to disk, and stop cleanly so the run can be continued with `resume`.
 
 During execution, real-time progress lines are emitted in standard UCI `info string` format:
 ```text
