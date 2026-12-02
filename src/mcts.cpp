@@ -167,6 +167,29 @@ namespace islay {
       return std::clamp(output.value + 0.1f * output.margin, -1.0f, 1.0f);
     }
 
+    void validate_evaluation(const Evaluation &output) {
+      if (!std::isfinite(output.value) || output.value < -1 || output.value > 1 || !std::isfinite(output.margin) ||
+          output.margin < -1 || output.margin > 1 ||
+          !std::all_of(output.logits.begin(), output.logits.end(), [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("MCTS evaluator returned invalid logits/value");
+    }
+
+    void softmax_priors(std::span<const Square> actions, const std::array<float, kPolicySize> &logits,
+                        std::span<float> priors) noexcept {
+      float maximum = logits[actions[0]];
+      for (std::size_t i = 1; i < actions.size(); ++i)
+        maximum = std::max(maximum, logits[actions[i]]);
+      double total = 0.0;
+      for (std::size_t i = 0; i < actions.size(); ++i) {
+        const double p = std::exp(static_cast<double>(logits[actions[i]]) - maximum);
+        priors[i]      = static_cast<float>(p);
+        total += p;
+      }
+      const float inv_total = static_cast<float>(1.0 / total);
+      for (std::size_t i = 0; i < actions.size(); ++i)
+        priors[i] *= inv_total;
+    }
+
     class Search {
     public:
       Search(const Board &board, Evaluator &evaluator, const MctsLimits &limits, std::stop_token stop,
@@ -198,6 +221,9 @@ namespace islay {
               result_.reason = MctsStop::MemoryLimit;
               if (tree_)
                 tree_->clear();
+            } else if (try_solve_root_endgame(status, start)) {
+              result_.elapsed_us = std::chrono::duration<double, std::micro>(MctsClock::now() - start).count();
+              return result_;
             } else {
               init_tt();
               bool reused = false;
@@ -460,6 +486,88 @@ namespace islay {
         return false;
       }
 
+      bool try_solve_root_endgame(const GameStatus &status, MctsClock::time_point start) {
+        const int root_empties = 64 - board_.count();
+        if (limits_.exploration || limits_.simulations == 0 || status.action_count() <= 1 ||
+            root_empties > limits_.root_endgame_empties)
+          return false;
+
+        const bool is_timed     = (limits_.deadline != MctsClock::time_point::max() &&
+                                   limits_.simulations == std::numeric_limits<std::uint64_t>::max());
+        const auto remaining_ms = [&]() -> std::int64_t {
+          if (!is_timed)
+            return std::numeric_limits<std::int64_t>::max();
+          const auto now = MctsClock::now();
+          return now >= limits_.deadline
+                         ? 0
+                         : std::chrono::duration_cast<std::chrono::milliseconds>(limits_.deadline - now).count();
+        };
+        const std::int64_t time_left_ms = remaining_ms();
+        // Beyond endgame_solver_empties (17..18 empties), skip direct root solve if clock is very low.
+        if (root_empties > limits_.endgame_solver_empties && time_left_ms < 100)
+          return false;
+
+        const bool want_margin = (root_empties <= limits_.endgame_margin_empties) ||
+                                 (root_empties <= 15 && time_left_ms >= 60) ||
+                                 (root_empties == 16 && time_left_ms >= 150);
+
+        std::array<Square, kPolicySize> priority_arr{};
+        int                             priority_cnt = 0;
+        if (!want_margin) {
+          Evaluation out;
+          evaluator_.evaluate(std::span(&board_, 1), std::span(&out, 1), stop_);
+          ++result_.evaluations;
+          if (interrupted()) {
+            (void) start;
+            return true;
+          }
+          validate_evaluation(out);
+
+          std::array<Square, kPolicySize> actions{};
+          std::array<float, kPolicySize>  priors{};
+          for (int i = 0; i < result_.action_count; ++i)
+            actions[i] = result_.actions[i].action;
+          softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(result_.action_count)),
+                         out.logits, std::span<float>(priors.data(), static_cast<std::size_t>(result_.action_count)));
+
+          std::array<int, kPolicySize> order_idx{};
+          for (int i = 0; i < result_.action_count; ++i) {
+            result_.actions[i].prior           = priors[i];
+            result_.network_priors[actions[i]] = priors[i];
+            order_idx[i]                       = i;
+          }
+          std::sort(order_idx.begin(), order_idx.begin() + result_.action_count,
+                    [&](int a, int b) { return priors[a] > priors[b]; });
+          for (int i = 0; i < result_.action_count; ++i)
+            priority_arr[priority_cnt++] = actions[order_idx[i]];
+        }
+
+        const auto solved = solve_root_endgame(
+                board_, root_empties, want_margin,
+                std::span<const Square>(priority_arr.data(), static_cast<std::size_t>(priority_cnt)));
+        if (solved.best_move == NOMOVE)
+          return false;
+
+        const double val    = solved.exact_margin ? static_cast<double>(margin_value(solved.score))
+                                                  : static_cast<double>(solved.score);
+        result_.best_move   = solved.best_move;
+        result_.value       = val;
+        result_.simulations = 1;
+        result_.pv[0]       = solved.best_move;
+        result_.pv_length   = 1;
+        for (int i = 0; i < result_.action_count; ++i) {
+          if (result_.actions[i].action == solved.best_move) {
+            result_.actions[i].visits = 1;
+            result_.actions[i].value  = val;
+            break;
+          }
+        }
+        result_.reason = is_timed ? MctsStop::Deadline : MctsStop::SimulationLimit;
+        if (tree_)
+          tree_->clear();
+        return true;
+      }
+
       float solve_endgame_leaf(Index index, const Board &board, int empties) noexcept {
         const float leaf_val         = (empties <= limits_.endgame_margin_empties)
                                                ? margin_value(solve_exact_margin(board, empties))
@@ -493,10 +601,7 @@ namespace islay {
         ++result_.evaluations;
         if (interrupted())
           return false;
-        if (!std::isfinite(output.value) || output.value < -1 || output.value > 1 || !std::isfinite(output.margin) ||
-            output.margin < -1 || output.margin > 1 ||
-            !std::all_of(output.logits.begin(), output.logits.end(), [](float x) { return std::isfinite(x); }))
-          throw std::runtime_error("MCTS evaluator returned invalid logits/value");
+        validate_evaluation(output);
 
         std::array<Square, kPolicySize> actions;
         int                             n     = 0;
@@ -532,21 +637,14 @@ namespace islay {
           }
         }
 
-        float maximum = output.logits[actions[0]];
-        for (int i = 1; i < n; ++i)
-          maximum = std::max(maximum, output.logits[actions[i]]);
-        std::array<double, kPolicySize> probabilities;
-        double                          total = 0;
-        for (int i = 0; i < n; ++i) {
-          probabilities[i] = std::exp(static_cast<double>(output.logits[actions[i]]) - maximum);
-          total += probabilities[i];
-        }
-        const double inv_total = 1.0 / total;
-        const auto   first     = static_cast<Index>(nodes_.size());
+        std::array<float, kPolicySize> priors{};
+        softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), output.logits,
+                       std::span<float>(priors.data(), static_cast<std::size_t>(n)));
+        const auto first = static_cast<Index>(nodes_.size());
         for (int i = 0; i < n; ++i) {
           Node child;
           child.action = static_cast<std::uint8_t>(actions[i]);
-          child.prior  = static_cast<float>(probabilities[i] * inv_total);
+          child.prior  = priors[i];
           if (index == 0) {
             result_.network_priors[actions[i]] = child.prior;
             if (limits_.exploration) {
@@ -777,13 +875,8 @@ namespace islay {
             }
             return false;
           }
-          for (std::size_t i = 0; i < eval_outputs.size(); ++i) {
-            if (!std::isfinite(eval_outputs[i].value) || eval_outputs[i].value < -1 || eval_outputs[i].value > 1 ||
-                !std::isfinite(eval_outputs[i].margin) || eval_outputs[i].margin < -1 || eval_outputs[i].margin > 1 ||
-                !std::all_of(eval_outputs[i].logits.begin(), eval_outputs[i].logits.end(),
-                             [](float x) { return std::isfinite(x); }))
-              throw std::runtime_error("MCTS evaluator returned invalid logits/value in batch");
-          }
+          for (std::size_t i = 0; i < eval_outputs.size(); ++i)
+            validate_evaluation(eval_outputs[i]);
         }
 
         // 3. Revert virtual loss, expand nodes and backpropagate true values
@@ -838,21 +931,14 @@ namespace islay {
                   }
                 }
 
-                float maximum = logits[actions[0]];
-                for (int i = 1; i < n; ++i)
-                  maximum = std::max(maximum, logits[actions[i]]);
-                std::array<double, kPolicySize> probabilities;
-                double                          total = 0;
-                for (int i = 0; i < n; ++i) {
-                  probabilities[i] = std::exp(static_cast<double>(logits[actions[i]]) - maximum);
-                  total += probabilities[i];
-                }
-                const double inv_total = 1.0 / total;
-                const auto   first     = static_cast<Index>(nodes_.size());
+                std::array<float, kPolicySize> priors{};
+                softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), logits,
+                               std::span<float>(priors.data(), static_cast<std::size_t>(n)));
+                const auto first = static_cast<Index>(nodes_.size());
                 for (int i = 0; i < n; ++i) {
                   Node child;
                   child.action = static_cast<std::uint8_t>(actions[i]);
-                  child.prior  = static_cast<float>(probabilities[i] * inv_total);
+                  child.prior  = priors[i];
                   nodes_.push_back(child);
                 }
                 nodes_[sim.leaf_index].first_child = first;
@@ -976,7 +1062,8 @@ namespace islay {
     if (rule != Rule::Othello || (board.player & board.opponent) || !std::isfinite(limits.c_puct) ||
         limits.c_puct < 0 || limits.c_puct > 1e6 || limits.endgame_solver_empties < 0 ||
         limits.endgame_solver_empties > 64 || limits.endgame_margin_empties < 0 || limits.endgame_margin_empties > 64 ||
-        limits.batch_size < 1 || limits.batch_size > 64)
+        limits.root_endgame_empties < 0 || limits.root_endgame_empties > 64 || limits.batch_size < 1 ||
+        limits.batch_size > 64)
       throw std::invalid_argument("MCTS requires Othello, disjoint discs, valid endgame empties, batch_size in [1, 64] "
                                   "and c_puct in [0, 1000000]");
     if (limits.exploration) {

@@ -83,7 +83,9 @@ namespace islay {
     }
     if (evaluator) {
       if (cached_backend_ != evaluator || !eval_cache_) {
-        eval_cache_     = std::make_unique<CachedEvaluator>(*evaluator, 32 * 1024 * 1024);
+        // Entry is 288 B; std::bit_floor(64 MiB / 288) yields 131,072 slots (36 MiB allocated vs 18 MiB at 32 MiB).
+        // ponytail: keep fp32 Entry + 1-way table; add fp16/2-way only if eval cache misses measurably limit NPS.
+        eval_cache_     = std::make_unique<CachedEvaluator>(*evaluator, 64 * 1024 * 1024);
         cached_backend_ = evaluator;
       }
     } else {

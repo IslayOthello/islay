@@ -552,10 +552,11 @@ namespace islay {
 
       void cmd_search(std::string tok, std::istringstream &is) {
         MctsLimits limits;
-        limits.simulations        = std::numeric_limits<std::uint64_t>::max();
-        limits.tree_bytes         = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
-        limits.batch_size         = options_.mcts_batch;
-        limits.q_aware_early_stop = options_.mcts_q_aware_stop;
+        limits.simulations          = std::numeric_limits<std::uint64_t>::max();
+        limits.tree_bytes           = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
+        limits.batch_size           = options_.mcts_batch;
+        limits.q_aware_early_stop   = options_.mcts_q_aware_stop;
+        limits.root_endgame_empties = 18;
 
         bool          nodes = false, timed = false, infinite = false;
         std::uint64_t milliseconds = 0;
@@ -694,10 +695,9 @@ namespace islay {
             if (movestogo > 0) {
               remaining = movestogo;
             } else {
-              // Estimate remaining moves for our side.
-              // Total game ≈ 54 half-moves; we play half of them.
-              // At ply p, expected remaining for us = max(1, (54 - p + 1) / 2).
-              const int total_ply = 54;
+              // Estimate remaining moves before the direct endgame solver takes over at 18 empties (ply ~42).
+              // Using total_ply = 46 avoids hoarding clock for exact-solved endgame moves.
+              const int total_ply = 46;
               const int ply_left  = std::max(1, total_ply - ply_played);
               remaining           = std::max(std::int64_t{1}, static_cast<std::int64_t>((ply_left + 1) / 2));
             }
@@ -736,6 +736,8 @@ namespace islay {
         }
 
         try {
+          if (infinite)
+            limits.root_endgame_empties = 0;
           search_.start(board_, options_.rule, limits, infinite, neural_);
         } catch (const std::exception &error) {
           out_ << "info error: could not start search: " << error.what() << '\n';

@@ -5,6 +5,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "endgame.hpp"
+
 namespace islay {
   namespace {
 
@@ -505,6 +507,62 @@ namespace islay {
         const auto wld_res                = mcts_search(forced_loss, Rule::Othello, loss_eval, wld_limits);
         if (!valid_result(forced_loss, wld_res, wld_limits) || !close(wld_res.value, -1.0))
           return false;
+
+        // Direct root endgame solve: skips MCTS tree at <=16 empties for exact margin (0 NN calls),
+        // and uses 1 NN call to prioritize WLD moves at 17..18 empties (disabled when exploration != nullptr).
+        MctsLimits root_mar_limits;
+        root_mar_limits.root_endgame_empties = 18;
+        root_mar_limits.simulations          = 64;
+        TestEvaluator root_eval;
+        const auto    root_mar_res = mcts_search(forced_loss, Rule::Othello, root_eval, root_mar_limits);
+        if (!valid_result(forced_loss, root_mar_res, root_mar_limits) || root_mar_res.best_move != 0 ||
+            root_mar_res.evaluations != 0 || root_mar_res.simulations != 1 || root_eval.calls != 0)
+          return false;
+
+        // Self-play exploration bypasses direct root shortcut to preserve MCTS visit targets.
+        RootExploration root_exp;
+        root_exp.fraction    = 0.25f;
+        const auto fl_status = game_status(forced_loss);
+        const int  fl_cnt    = fl_status.action_count();
+        auto       fl_moves  = fl_status.moves;
+        while (fl_moves)
+          root_exp.noise[pop_lsb(fl_moves)] = 1.0f / fl_cnt;
+        root_mar_limits.exploration = &root_exp;
+        const auto selfplay_res     = mcts_search(forced_loss, Rule::Othello, root_eval, root_mar_limits);
+        if (!valid_result(forced_loss, selfplay_res, root_mar_limits) || selfplay_res.simulations != 64 ||
+            root_eval.calls == 0)
+          return false;
+
+        // 17-empty direct root WLD solve uses 1 NN eval and returns exact optimal WLD move
+        Board pos17 = start;
+        rng         = 0x12345678ULL;
+        while (64 - pos17.count() > 17) {
+          auto pm = pos17.moves();
+          if (!pm) {
+            pos17 = pos17.passed();
+            continue;
+          }
+          rng ^= rng << 13;
+          rng ^= rng >> 7;
+          rng ^= rng << 17;
+          auto k = rng % popcount(pm);
+          while (k--)
+            pm &= pm - 1;
+          pos17 = pos17.play(pop_lsb(pm));
+        }
+        if (64 - pos17.count() == 17 && game_status(pos17).action_count() > 1) {
+          TestEvaluator eval17;
+          MctsLimits    limits17;
+          limits17.root_endgame_empties = 18;
+          limits17.simulations          = 64;
+          const auto res17              = mcts_search(pos17, Rule::Othello, eval17, limits17);
+          const int  expected_w17       = solve_exact_wld(pos17, 17);
+          Board      child17;
+          if (!valid_result(pos17, res17, limits17) || res17.evaluations != 1 || res17.simulations != 1 ||
+              eval17.calls != 1 || !try_play(pos17, res17.best_move, child17) ||
+              -solve_exact_wld(child17, 64 - child17.count()) != expected_w17)
+            return false;
+        }
       }
 
       return true;
