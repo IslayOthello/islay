@@ -1,4 +1,3 @@
-// Board is always mover-relative.
 #ifndef ISLAY_BOARD_HPP
 #define ISLAY_BOARD_HPP
 
@@ -18,9 +17,6 @@ namespace islay {
     Bitboard opponent{};
 
     [[nodiscard]] static Board start() noexcept {
-      //     a b c d e f g h
-      //   4       O X            d4=27 e5=36 white
-      //   5       X O            e4=28 d5=35 black
       return Board{square_bb(28) | square_bb(35), square_bb(27) | square_bb(36)};
     }
 
@@ -51,7 +47,6 @@ namespace islay {
       return Board{symmetry_bb(player, s), symmetry_bb(opponent, s)};
     }
 
-    // Cached perft is TT-bound; transform chaining and forced unrolling regressed.
     [[nodiscard]] Board canonical() const noexcept {
       Board best = *this;
       for (int s = 1; s < 8; ++s) {
@@ -78,7 +73,6 @@ namespace islay {
 
     [[nodiscard]] bool operator==(const Board &) const noexcept = default;
 
-    // Whitespace is ignored; false means malformed diagram or side-to-move.
     [[nodiscard]] bool set(const std::string &diagram, char stm) noexcept;
 
     [[nodiscard]] std::string to_string(Color stm) const;
@@ -92,4 +86,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_BOARD_HPP
+#endif

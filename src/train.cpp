@@ -20,9 +20,9 @@ namespace islay {
 
     TrainingSample make_sample_from_record(const ReplayRecord &r) {
       TrainingSample sample;
-      sample.board        = r.board;
-      sample.legal_moves  = r.legal;
-      sample.forced_pass  = (r.pass != 0);
+      sample.board         = r.board;
+      sample.legal_moves   = r.legal;
+      sample.forced_pass   = (r.pass != 0);
       sample.target_wdl    = replay_wdl_target(r);
       sample.target_margin = replay_margin_target(r);
 
@@ -44,9 +44,9 @@ namespace islay {
       if (s == 0)
         return src;
       TrainingSample dst;
-      dst.board        = src.board.symmetry(s);
-      dst.legal_moves  = Board::symmetry_bb(src.legal_moves, s);
-      dst.forced_pass  = src.forced_pass;
+      dst.board         = src.board.symmetry(s);
+      dst.legal_moves   = Board::symmetry_bb(src.legal_moves, s);
+      dst.forced_pass   = src.forced_pass;
       dst.target_wdl    = src.target_wdl;
       dst.target_margin = src.target_margin;
 
@@ -128,12 +128,12 @@ namespace islay {
     out.resize(batch_size);
     std::uniform_int_distribution<std::size_t> dist_idx(0, current_size - 1);
     std::uniform_int_distribution<int>         dist_sym(0, 7);
-    constexpr std::array<int, 8> phase_schedule{0, 0, 1, 1, 1, 2, 2, 2};
+    constexpr std::array<int, 8>               phase_schedule{0, 0, 1, 1, 1, 2, 2, 2};
     std::uniform_int_distribution<std::size_t> retry_dist(0, current_size - 1);
 
     for (std::size_t i = 0; i < batch_size; ++i) {
-      const int requested_phase = phase_schedule[i % phase_schedule.size()];
-      std::size_t selected       = dist_idx(rng);
+      const int   requested_phase = phase_schedule[i % phase_schedule.size()];
+      std::size_t selected        = dist_idx(rng);
       if (phase_counts_[requested_phase] > 0) {
         for (int attempt = 0; attempt < 64; ++attempt) {
           const std::size_t candidate = retry_dist(rng);
@@ -147,11 +147,11 @@ namespace islay {
       if (!augment) {
         out[i] = src;
       } else {
-        const int s      = dist_sym(rng);
-        auto     &dst    = out[i];
-        dst.board        = src.board.symmetry(s);
-        dst.legal_moves  = Board::symmetry_bb(src.legal_moves, s);
-        dst.forced_pass  = src.forced_pass;
+        const int s       = dist_sym(rng);
+        auto     &dst     = out[i];
+        dst.board         = src.board.symmetry(s);
+        dst.legal_moves   = Board::symmetry_bb(src.legal_moves, s);
+        dst.forced_pass   = src.forced_pass;
         dst.target_wdl    = src.target_wdl;
         dst.target_margin = src.target_margin;
 
@@ -164,10 +164,6 @@ namespace islay {
     }
     return true;
   }
-
-  // ---------------------------------------------------------------------------
-  //  AlphaZeroTrainer Implementation
-  // ---------------------------------------------------------------------------
 
   AlphaZeroTrainer::AlphaZeroTrainer(const PipelineConfig &config) :
       config_(config), net_(std::make_shared<NativeNeuralNet>()), buffer_(100000) {
@@ -195,7 +191,6 @@ namespace islay {
         buffer_.push_game(records);
         games_completed_.fetch_add(1);
       } catch (const std::exception &e) {
-        // Continue worker on transient search exception
       }
     }
   }
@@ -227,12 +222,10 @@ namespace islay {
         config_.target_steps = config_.target_epochs * batches_per_epoch;
       }
     } else {
-      // 1. Launch self-play worker threads
       workers.reserve(config_.num_workers);
       for (std::uint32_t w = 0; w < config_.num_workers; ++w)
         workers.emplace_back(&AlphaZeroTrainer::worker_loop, this, static_cast<int>(w));
 
-      // 2. Wait for warmup games
       while (!stop_requested_.load() && games_completed_.load() < config_.warmup_games)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -241,7 +234,6 @@ namespace islay {
     std::vector<TrainingSample> batch;
     const auto                  start_time = std::chrono::steady_clock::now();
 
-    // 3. Training Loop
     const std::uint64_t start_step = step_.load();
     const std::uint64_t end_step   = start_step + config_.target_steps;
 
@@ -316,7 +308,6 @@ namespace islay {
       }
     }
 
-    // Fold EMA weights into active fused model and save
     net_->fuse_ema();
     if (!config_.output_file.empty()) {
       net_->save(config_.output_file, step_.load(), true);
@@ -330,22 +321,17 @@ namespace islay {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  //  Selftest
-  // ---------------------------------------------------------------------------
-
   bool train_selftest() {
     try {
       ReplayBuffer buf(1000);
       if (buf.size() != 0 || buf.capacity() != 1000)
         return false;
 
-      // 1. Generate one self-play game with random net
       auto                  net = std::make_shared<NativeNeuralNet>();
       NativeNeuralEvaluator eval(net, true);
 
       SelfplayConfig cfg;
-      cfg.simulations       = 4; // tiny budget for instant test
+      cfg.simulations       = 4;
       cfg.tree_bytes        = 1024 * 1024;
       cfg.temperature_plies = 4;
 
@@ -357,20 +343,17 @@ namespace islay {
       if (buf.size() != game.size() * 8)
         return false;
 
-      // 2. Sample batch with symmetry augmentation
       std::mt19937_64             rng(42);
       std::vector<TrainingSample> batch;
       if (!buf.sample_batch(4, batch, rng, true) || batch.size() != 4)
         return false;
 
-      // 3. Perform 1 training step
       OptimizerConfig opt;
       opt.learning_rate  = 0.01f;
       const auto metrics = net->train_batch(batch, opt);
       if (!std::isfinite(metrics.total_loss) || metrics.total_loss <= 0.0f)
         return false;
 
-      // 4. Test replay serialization & load_file
       const std::string tmp_file = "_build/selftest_replay.bin";
       {
         std::ofstream out(tmp_file, std::ios::binary);

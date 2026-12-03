@@ -150,9 +150,8 @@ namespace islay {
       throw std::invalid_argument("neural batch must have matching spans and at most 128 boards");
     if (boards.empty() || stop.stop_requested())
       return;
-    const std::size_t n         = boards.size();
-    const bool        is_coreml = (impl_->backend == std::string_view("onnx-coreml"));
-    // CoreML ANE recompiles on each unseen batch shape; chunk into fixed kBatch=12 slices.
+    const std::size_t               n            = boards.size();
+    const bool                      is_coreml    = (impl_->backend == std::string_view("onnx-coreml"));
     constexpr std::size_t           kCoremlChunk = 12;
     thread_local std::vector<float> input;
 
@@ -172,7 +171,6 @@ namespace islay {
       const char              *output_names[] = {"policy_logits", "wdl", "margin"};
       Ort::RunOptions          run;
       const std::stop_callback cancel(stop, [&run]() noexcept {
-        // ORT explicitly permits terminating a Run from another thread.
         auto *status = Ort::GetApi().RunOptionsSetTerminate(run);
         if (status)
           Ort::GetApi().ReleaseStatus(status);

@@ -8,28 +8,27 @@
 
 namespace islay {
 
-  // Othello passes; Reversi ends on the first stuck side.
   enum class Rule { Othello, Reversi };
 
   [[nodiscard]] const char *rule_name(Rule r) noexcept;
 
   struct Options {
     Rule        rule              = Rule::Othello;
-    int         perft_hash_mib    = 512; // perft transposition table size, in MiB
-    int         mcts_hash_mib     = 64; // single-worker tree arena, independent of PerftTT
+    int         perft_hash_mib    = 512;
+    int         mcts_hash_mib     = 64;
     int         mcts_batch        = 12;
     bool        mcts_q_aware_stop = true;
-    std::string eval_file; // empty selects the explicit uniform scaffold
+    std::string eval_file;
   };
 
   struct OptionSpec {
     std::string                                         name;
-    std::string                                         type; // "combo" | "spin" | "check" | "string" | "button"
-    std::string                                         def; // default value, string form
-    std::vector<std::string>                            vars; // choices, for "combo"
-    long                                                min = 0; // for "spin"
+    std::string                                         type;
+    std::string                                         def;
+    std::vector<std::string>                            vars;
+    long                                                min = 0;
     long                                                max = 0;
-    std::function<bool(Options &, const std::string &)> apply; // parse+set; false if invalid
+    std::function<bool(Options &, const std::string &)> apply;
   };
 
   [[nodiscard]] const std::vector<OptionSpec> &option_specs();
@@ -40,4 +39,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_OPTIONS_HPP
+#endif

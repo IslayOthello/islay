@@ -1,4 +1,3 @@
-// Public and debug-only commands are documented in UCI.md.
 #include "uci.hpp"
 
 #include <algorithm>
@@ -26,6 +25,7 @@
 #include "board.hpp"
 #include "endgame.hpp"
 #include "game.hpp"
+#include "hash.hpp"
 #include "mcts.hpp"
 #include "movegen.hpp"
 #include "neural.hpp"
@@ -108,7 +108,6 @@ namespace islay {
         struct sigaction sa{};
         sa.sa_handler = handle_datagen_sigint;
         sigemptyset(&sa.sa_mask);
-        // Pause cleanly between games on first Ctrl+C; let a second Ctrl+C terminate immediately.
         sa.sa_flags = SA_RESETHAND;
         if (sigaction(SIGINT, &sa, &prev_) == 0)
           installed_ = true;
@@ -265,7 +264,6 @@ namespace islay {
     public:
       void run() {
         std::ios::sync_with_stdio(false);
-        // getline must not flush cout outside the shared output mutex.
         std::cin.tie(nullptr);
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -276,7 +274,6 @@ namespace islay {
           if (cmd == "quit" || cmd == "exit") {
             break;
           }
-          // Quiesce outside the output lock; rejected mutations also cancel.
           if (cmd == "position" || cmd == "ucinewgame" || cmd == "setoption" || cmd == "go" || cmd == "datagen" ||
               cmd == "train" || cmd == "value" || cmd == "eval" || cmd == "policy" ||
               (debug_ && (cmd == "test" || cmd == "selftest" || cmd == "bench")))
@@ -291,9 +288,9 @@ namespace islay {
       Board                      board_ = Board::start();
       Color                      stm_   = Color::Black;
       Options                    options_{};
-      int                        perft_tt_mib_ = 512; // tracks Options::perft_hash_mib so setoption can resize
+      int                        perft_tt_mib_ = 512;
       PerftTT                    tt_{512};
-      bool                       debug_ = false; // `debug on` unlocks the development commands
+      bool                       debug_ = false;
       std::ostringstream         out_;
       std::mutex                 output_mutex_;
       SearchController           search_{std::cout, output_mutex_};
@@ -450,7 +447,6 @@ namespace islay {
             }
           }
           options_ = std::move(candidate);
-          // Option changes invalidate rule-dependent caches.
           if (perft_tt_mib_ != options_.perft_hash_mib) {
             perft_tt_mib_ = options_.perft_hash_mib;
             tt_.resize(static_cast<std::size_t>(perft_tt_mib_));
@@ -465,7 +461,6 @@ namespace islay {
         }
       }
 
-      // Commit the new position only after every move validates.
       void cmd_position(std::istringstream &is) {
         std::string tok;
         if (!(is >> tok))
@@ -516,7 +511,7 @@ namespace islay {
         }
         if (!has_moves)
           search_.clear_tree();
-        board_ = tb; // commit only after the whole command validated
+        board_ = tb;
         stm_   = ts;
       }
 
@@ -552,19 +547,19 @@ namespace islay {
 
       void cmd_search(std::string tok, std::istringstream &is) {
         MctsLimits limits;
-        limits.simulations          = std::numeric_limits<std::uint64_t>::max();
-        limits.tree_bytes           = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
-        limits.batch_size           = options_.mcts_batch;
-        limits.q_aware_early_stop   = options_.mcts_q_aware_stop;
-        limits.root_endgame_empties = 18;
+        limits.simulations            = std::numeric_limits<std::uint64_t>::max();
+        limits.tree_bytes             = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
+        limits.batch_size             = options_.mcts_batch;
+        limits.q_aware_early_stop     = options_.mcts_q_aware_stop;
+        limits.endgame_solver_empties = 12;
+        limits.endgame_margin_empties = 8;
+        limits.root_endgame_empties   = 18;
 
         bool          nodes = false, timed = false, infinite = false;
         std::uint64_t milliseconds = 0;
 
-        // Fischer-clock fields (all in ms; -1 means not provided)
         std::int64_t wtime = -1, btime = -1, winc = 0, binc = 0, movestogo = 0;
 
-        // Helper: read the next token as int64; return false on failure
         auto parse_i64 = [&](std::int64_t &out) -> bool {
           std::string v;
           if (!(is >> v))
@@ -572,7 +567,6 @@ namespace islay {
           auto res = std::from_chars(v.data(), v.data() + v.size(), out);
           return res.ec == std::errc{} && res.ptr == v.data() + v.size();
         };
-        // Helper: read the next token as uint64; return false on failure
         auto parse_u64 = [&](std::uint64_t &out) -> bool {
           std::string v;
           if (!(is >> v))
@@ -581,7 +575,6 @@ namespace islay {
           return res.ec == std::errc{} && res.ptr == v.data() + v.size();
         };
 
-        // Track whether we saw any error that should abort
         std::string parse_error;
 
         do {
@@ -638,7 +631,6 @@ namespace islay {
           } else if (tok == "movestogo") {
             parse_i64(movestogo);
           }
-          // unknown tokens (depth, ponder, searchmoves…) are silently skipped
         } while (is >> tok);
 
         if (!parse_error.empty()) {
@@ -646,10 +638,8 @@ namespace islay {
           return;
         }
 
-        // Fischer TC requires both wtime and btime
         const bool has_tc = (wtime >= 0 && btime >= 0);
 
-        // Must have at least one recognised limit
         if (!infinite && !nodes && !timed && !has_tc) {
           out_ << "info error: expected go nodes <N> [movetime <MS>], "
                   "movetime <MS>, wtime <MS> btime <MS> [...], or infinite\n";
@@ -664,47 +654,27 @@ namespace islay {
              << (neural_ ? neural_->description() : "uniform (P2 scaffold; no trained network)") << '\n';
         flush_output();
 
-        // --- Time allocation (priority: movetime > Fischer TC > nodes/infinite) ---
         if (timed) {
           const std::uint64_t margin = (milliseconds >= 10) ? 3 : (milliseconds > 2 ? 1 : 0);
           limits.deadline            = Clock::now() + std::chrono::milliseconds(milliseconds - margin);
         } else if (!nodes && has_tc) {
-          // UCI standard: wtime = White's clock, btime = Black's clock.
-          // Othello starts with Black to move.
           const bool         we_are_black = (stm_ == Color::Black);
           const std::int64_t our_time     = we_are_black ? btime : wtime;
           const std::int64_t our_inc      = we_are_black ? binc : winc;
           if (our_time > 0) {
-            // --- Othello-aware time management ---
-            //
-            // Othello on 8×8 lasts ~54 half-moves on average (range 30-60).
-            // Discs on board = board_.count(), starts at 4.
-            // Ply played ≈ disc_count - 4  (each move adds ≥1 disc on average).
-            //
-            // We allocate time with three components:
-            //   1. base  = our_time / estimated_remaining_moves
-            //   2. bonus = importance_factor * base   (peaks at midgame)
-            //   3. inc   = 0.85 * our_inc
-            //
-            // Safety: always leave at least 150ms + 1% of remaining time on clock.
 
-            const int disc_count = board_.count(); // 4..64
-            const int ply_played = disc_count - 4; // 0..60
+            const int disc_count = board_.count();
+            const int ply_played = disc_count - 4;
 
             std::int64_t remaining;
             if (movestogo > 0) {
               remaining = movestogo;
             } else {
-              // Estimate remaining moves before the direct endgame solver takes over at 18 empties (ply ~42).
-              // Using total_ply = 46 avoids hoarding clock for exact-solved endgame moves.
               const int total_ply = 46;
               const int ply_left  = std::max(1, total_ply - ply_played);
               remaining           = std::max(std::int64_t{1}, static_cast<std::int64_t>((ply_left + 1) / 2));
             }
 
-            // Importance curve: flat 1.0 in opening (ply 0-10),
-            // rises to 1.4 at midgame (ply ~25), falls back to 0.7 near endgame (ply 48+).
-            // Piecewise linear over ply_played.
             double importance;
             if (ply_played <= 10)
               importance = 1.00;
@@ -715,22 +685,18 @@ namespace islay {
             else
               importance = 1.00 - 0.30 * std::min((ply_played - 40) / 20.0, 1.0);
 
-            // Safety reserve: keep at least 150ms + 1% of remaining time
             const std::int64_t reserve = std::max(std::int64_t{150}, our_time / 100);
             const std::int64_t usable  = std::max(std::int64_t{10}, our_time - reserve);
 
-            // Base allocation
             const double base = static_cast<double>(usable) / static_cast<double>(remaining);
             const double inc  = static_cast<double>(our_inc) * 0.85;
 
             std::int64_t alloc = static_cast<std::int64_t>(base * importance + inc);
 
-            // Hard cap: never use more than 30% of remaining clock in one move
             alloc = std::min(alloc, usable * 3 / 10);
-            // Floor: always think at least 10ms
             alloc = std::max(alloc, std::int64_t{10});
 
-            const std::int64_t ipc_margin = 8; // IPC pipe delivery safety (ms)
+            const std::int64_t ipc_margin = 8;
             limits.deadline               = Clock::now() + std::chrono::milliseconds(alloc - ipc_margin);
           }
         }
@@ -799,8 +765,12 @@ namespace islay {
         std::uint64_t seed             = 20260909;
         std::uint32_t cache_mib        = 64;
         std::string   output_file      = "data.bin";
-        bool          allow_coreml     = true;
-        bool          resume           = false;
+        std::string   openings_file;
+        double        opening_prob       = 0.75;
+        std::uint32_t adjudicate_empties = 12;
+        bool          prune_policy       = true;
+        bool          allow_coreml       = true;
+        bool          resume             = false;
 
         std::string tok;
         while (is >> tok) {
@@ -839,6 +809,23 @@ namespace islay {
               out_ << "info error: invalid output file\n";
               return;
             }
+          } else if (tok == "openings" || tok == "opening-file") {
+            if (!(is >> openings_file) || openings_file.empty()) {
+              out_ << "info error: invalid openings file\n";
+              return;
+            }
+          } else if (tok == "opening-prob" || tok == "xot-prob") {
+            if (!(is >> opening_prob) || !std::isfinite(opening_prob) || opening_prob < 0.0 || opening_prob > 1.0) {
+              out_ << "info error: invalid opening-prob (0 <= p <= 1)\n";
+              return;
+            }
+          } else if (tok == "adjudicate" || tok == "adj") {
+            if (!(is >> adjudicate_empties) || adjudicate_empties > 14) {
+              out_ << "info error: invalid adjudicate empties (0..14)\n";
+              return;
+            }
+          } else if (tok == "no-prune") {
+            prune_policy = false;
           } else if (tok == "seed") {
             if (!(is >> seed)) {
               out_ << "info error: invalid seed\n";
@@ -877,13 +864,74 @@ namespace islay {
           return;
         }
 
+        struct DatagenOpening {
+          Board         board;
+          std::uint8_t  stm{};
+          std::uint16_t ply{};
+        };
+        std::vector<DatagenOpening> openings;
+        if (!openings_file.empty()) {
+          try {
+            std::ifstream in(openings_file);
+            if (!in)
+              throw std::runtime_error("cannot open openings file '" + openings_file + "'");
+            std::string line;
+            while (std::getline(in, line)) {
+              std::istringstream ls(line);
+              std::string        op_tok;
+              if (!(ls >> op_tok) || op_tok[0] == '#')
+                continue;
+              Board         ob  = Board::start();
+              std::uint8_t  stm = 0;
+              std::uint16_t ply = 0;
+              if (op_tok == "fen") {
+                std::string diag, stmtok;
+                if (!(ls >> diag >> stmtok) || !ob.set(diag, stmtok[0]))
+                  throw std::runtime_error("invalid fen opening in '" + openings_file + "'");
+                stm = (color_of(stmtok[0]) == Color::White) ? 1 : 0;
+                ply = static_cast<std::uint16_t>(std::max(0, ob.count() - 4));
+              } else {
+                auto apply_mv = [&](const std::string &mv) {
+                  if (mv == "startpos" || mv == "moves")
+                    return;
+                  const Square sq = parse_square(mv);
+                  if (sq == PASS) {
+                    if (ob.has_moves() || !ob.passed().has_moves())
+                      throw std::runtime_error("illegal pass in openings file");
+                    ob = ob.passed();
+                  } else if (sq != NOMOVE && (ob.moves() & square_bb(sq))) {
+                    ob = ob.play(sq);
+                  } else {
+                    throw std::runtime_error("illegal opening move '" + mv + "'");
+                  }
+                  stm ^= 1u;
+                  ++ply;
+                };
+                apply_mv(op_tok);
+                std::string mv;
+                while (ls >> mv)
+                  apply_mv(mv);
+              }
+              if (!game_status(ob).terminal())
+                openings.push_back({ob, stm, ply});
+            }
+            if (openings.empty())
+              throw std::runtime_error("openings file contains no playable positions");
+          } catch (const std::exception &e) {
+            out_ << "info error: " << e.what() << "\n";
+            return;
+          }
+        }
+
         SelfplayConfig config;
-        config.simulations      = sims;
-        config.fast_simulations = fast_sims;
-        config.full_search_prob = full_search_prob;
-        config.batch_size       = batch_size;
-        config.seed             = seed;
-        config.tree_bytes       = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
+        config.simulations        = sims;
+        config.fast_simulations   = fast_sims;
+        config.full_search_prob   = full_search_prob;
+        config.batch_size         = batch_size;
+        config.seed               = seed;
+        config.tree_bytes         = static_cast<std::size_t>(options_.mcts_hash_mib) * 1024 * 1024;
+        config.adjudicate_empties = static_cast<std::uint8_t>(adjudicate_empties);
+        config.prune_policy       = prune_policy;
 
         ReplayResumeInfo resume_info;
         if (resume) {
@@ -944,8 +992,13 @@ namespace islay {
 
         out_ << "info string datagen starting: games=" << games
              << (resumed_games > 0 ? " (resume from " + std::to_string(resumed_games) + ")" : "") << " sims=" << sims
-             << " fast_sims=" << fast_sims << " full_prob=" << full_search_prob << " threads=" << threads
-             << " batch=" << batch_size << " cache=" << cache_mib << " MiB output=" << output_file << "\n";
+             << " fast_sims=" << fast_sims << " full_prob=" << full_search_prob << " adjudicate=" << adjudicate_empties
+             << " prune=" << (prune_policy ? "on" : "off")
+             << (!openings.empty() ? (" openings=" + std::to_string(openings.size()) +
+                                      " (prob=" + std::to_string(opening_prob) + ")")
+                                   : "")
+             << " threads=" << threads << " batch=" << batch_size << " cache=" << cache_mib
+             << " MiB output=" << output_file << "\n";
         flush_output();
 
         const auto open_mode =
@@ -1004,7 +1057,19 @@ namespace islay {
 
               std::vector<ReplayRecord> records;
               try {
-                records = selfplay_game(g, cached, config);
+                Board         start_board = Board::start();
+                std::uint8_t  start_stm   = 0;
+                std::uint16_t start_ply   = 0;
+                if (!openings.empty()) {
+                  const std::uint64_t h = hash_board(g + 1, seed);
+                  if ((h & 0xFFFFULL) < static_cast<std::uint64_t>(opening_prob * 65536.0)) {
+                    const auto &op = openings[(h >> 16) % openings.size()];
+                    start_board    = op.board;
+                    start_stm      = op.stm;
+                    start_ply      = op.ply;
+                  }
+                }
+                records = selfplay_game(g, cached, config, start_board, start_stm, start_ply);
               } catch (const std::exception &e) {
                 stop_workers.store(true, std::memory_order_relaxed);
                 const std::lock_guard lock(output_mutex_);
@@ -1279,7 +1344,6 @@ namespace islay {
                     << "time: " << format_duration(last_metrics.elapsed_sec) << " -> " << config.output_file << "\n"
                     << std::flush;
 
-          // Update active neural evaluator in current UCI session
           neural_ = std::make_shared<NativeNeuralEvaluator>(trainer.net(), true);
           std::cout << "info string active evaluator updated to trained model (" << trainer.net()->training_steps()
                     << " steps)\n"
@@ -1688,8 +1752,6 @@ namespace islay {
         out_ << "symmetry invariance perft(6): " << (sym_ok ? "ok" : "MISMATCH") << '\n'
              << "symmetry cache perft(7): " << (symcache_ok ? "ok" : "MISMATCH") << '\n';
 
-        // Fixed legal playouts cover opening, middlegame, endgame and forced pass.
-        // Counts are frozen from the pre-optimization uncached implementation.
         struct PerftCase {
           Board         board;
           std::uint64_t othello;
@@ -1749,7 +1811,7 @@ namespace islay {
               }
               b = b.passed();
               if (!b.has_moves())
-                break; // both stuck: game over
+                break;
               continue;
             }
             unsigned k = static_cast<unsigned>(rnd() % static_cast<unsigned>(popcount(m)));

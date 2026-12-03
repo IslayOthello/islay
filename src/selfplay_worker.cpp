@@ -19,7 +19,6 @@
 #include "selfplay.hpp"
 
 namespace {
-  // Private local protocol v1; all descriptors are inherited, no public listener or shm name.
   constexpr std::size_t kInputBytes = 128 * sizeof(float), kOutputBytes = 67 * sizeof(float);
   constexpr std::size_t kFrameBytes = 32 + islay::kMctsMaxPly * islay::kReplayRecordBytes;
   constexpr std::size_t kSlotBytes  = kInputBytes + kOutputBytes + kFrameBytes + 16;
@@ -50,8 +49,7 @@ namespace {
     SharedEvaluator(int memory, int control, std::size_t workers, std::size_t slot, int timeout) :
         control_(control), size_(workers * kSlotBytes), timeout_(timeout) {
       struct stat status{};
-      // Darwin reports shm lengths rounded to a VM page; Linux may retain the exact length.
-      const auto page = sysconf(_SC_PAGESIZE);
+      const auto  page = sysconf(_SC_PAGESIZE);
       if (page <= 0 || fstat(memory, &status) || status.st_size < static_cast<off_t>(size_) ||
           status.st_size >= static_cast<off_t>(size_) + page)
         throw std::invalid_argument("worker shm size mismatch");
@@ -118,11 +116,11 @@ namespace {
       if (answer != 'A')
         throw std::runtime_error("worker invalid inference acknowledgement");
       std::atomic_thread_fence(std::memory_order_acquire);
-      if (!std::all_of(output_, output_ + 67, [](float v) { return std::isfinite(v); }) ||
-          std::abs(output_[65]) > 1 || std::abs(output_[66]) > 1)
+      if (!std::all_of(output_, output_ + 67, [](float v) { return std::isfinite(v); }) || std::abs(output_[65]) > 1 ||
+          std::abs(output_[66]) > 1)
         throw std::runtime_error("worker invalid inference output");
       std::copy_n(output_, 65, outputs[0].logits.begin());
-      outputs[0].value = output_[65];
+      outputs[0].value  = output_[65];
       outputs[0].margin = output_[66];
     }
     void publish(std::uint64_t id, const islay::SelfplayConfig &config, std::span<const islay::ReplayRecord> records,
@@ -162,13 +160,21 @@ int main(int argc, char **argv) {
       std::cout << "{\"protocol\":\"islay-shm-v1\",\"slot_bytes\":" << kSlotBytes << "}\n";
       return 0;
     }
-    std::map<std::string, std::string> options{
-            {"--shm-fd", ""},    {"--control-fd", ""},          {"--workers", ""},
-            {"--slot", ""},      {"--seed", "20260909"},        {"--simulations", "128"},
-            {"--fast-simulations", "0"}, {"--full-search-prob", "1.0"},
-            {"--tree-mib", "1"}, {"--cache-mib", "1"},          {"--epsilon", "0.25"},
-            {"--alpha", "0.3"},  {"--temperature-plies", "16"}, {"--timeout-ms", "30000"}};
-    std::map<std::string, bool> seen;
+    std::map<std::string, std::string> options{{"--shm-fd", ""},
+                                               {"--control-fd", ""},
+                                               {"--workers", ""},
+                                               {"--slot", ""},
+                                               {"--seed", "20260909"},
+                                               {"--simulations", "128"},
+                                               {"--fast-simulations", "0"},
+                                               {"--full-search-prob", "1.0"},
+                                               {"--tree-mib", "1"},
+                                               {"--cache-mib", "1"},
+                                               {"--epsilon", "0.25"},
+                                               {"--alpha", "0.3"},
+                                               {"--temperature-plies", "16"},
+                                               {"--timeout-ms", "30000"}};
+    std::map<std::string, bool>        seen;
     for (int i = 1; i < argc; i += 2) {
       if (i + 1 == argc || !options.contains(argv[i]) || seen[argv[i]])
         throw std::invalid_argument("expected unique worker --option value pairs");
@@ -192,7 +198,7 @@ int main(int argc, char **argv) {
     if (memory == control)
       throw std::invalid_argument("worker descriptors must differ");
     SharedEvaluator evaluator(memory, control, workers, slot, integer(options["--timeout-ms"], 100, 120000));
-    close(memory); // The mapping owns the shared pages for the remainder of this process.
+    close(memory);
     islay::CachedEvaluator cache(evaluator, cache_bytes);
     evaluator.send('V');
     char command;

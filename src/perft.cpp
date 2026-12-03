@@ -9,9 +9,9 @@ namespace islay {
     template<Rule R>
     [[nodiscard]] ISLAY_FORCEINLINE std::uint64_t stuck_leaf_count(const Board &b) noexcept {
       if constexpr (R == Rule::Othello)
-        return b.passed().has_moves() ? 1u : 0u; // a pass is one leaf
+        return b.passed().has_moves() ? 1u : 0u;
       else
-        return 0u; // Reversi: no move ends the game
+        return 0u;
     }
 
     template<Rule R>
@@ -34,14 +34,13 @@ namespace islay {
           fill = 0;
         }
       }
-      for (int k = 0; k < fill; ++k) { // tail: fewer than W children left
+      for (int k = 0; k < fill; ++k) {
         const Bitboard cm = kb[k].moves();
         total += cm ? static_cast<std::uint64_t>(popcount(cm)) : stuck_leaf_count<R>(kb[k]);
       }
       return total;
     }
 
-    // flatten bloats the depth-specialized kernels; let the compiler choose inlining.
     template<Rule R>
     ISLAY_HOT std::uint64_t perft_impl(const Board &b, int depth) noexcept {
       const Bitboard moves = b.moves();
@@ -58,7 +57,7 @@ namespace islay {
           const Board passed = b.passed();
           return passed.has_moves() ? perft_impl<R>(passed, depth - 1) : 0u;
         } else {
-          return 0u; // Reversi: game over
+          return 0u;
         }
       }
 
@@ -81,7 +80,7 @@ namespace islay {
 
       if constexpr (D == 1) {
         if (moves) [[likely]] {
-          return static_cast<std::uint64_t>(popcount(moves)); // bulk-count
+          return static_cast<std::uint64_t>(popcount(moves));
         }
         return stuck_leaf_count<R>(b);
       } else {
@@ -90,7 +89,7 @@ namespace islay {
             const Board passed = b.passed();
             return passed.has_moves() ? perft_td<R, D - 1>(passed) : 0u;
           } else {
-            return 0u; // Reversi: game over
+            return 0u;
           }
         }
         if constexpr (D == 2 && movegen_batch_width() > 1)
@@ -174,7 +173,6 @@ namespace islay {
 
     template<Rule R>
     ISLAY_HOT std::uint64_t perft_cached_impl(const Board &b, int depth, PerftTT &tt) noexcept {
-      // Probe before movegen; depth-three entries use raw keys to avoid symmetry overhead.
       const bool use_tt = depth >= 3;
       Board      key{};
       if (use_tt) {
@@ -220,7 +218,6 @@ namespace islay {
 
     template<Rule R, int D>
     ISLAY_HOT std::uint64_t perft_cached_td(const Board &b, PerftTT &tt) noexcept {
-      // Keep symmetry sharing above depth three, where larger subtrees repay its cost.
       Board key{};
       if constexpr (D >= 3) {
         key = D >= 4 ? b.canonical() : b;

@@ -43,7 +43,7 @@ class TrainingReplay:
                 records = np.memmap(path, dtype=DTYPE, mode="r")
                 if len(records) == 0:
                     raise ValueError("direct replay .bin is empty")
-                if np.any(records["value_format"] > 1):
+                if np.any(records["value_format"] > 2):
                     raise ValueError("direct replay .bin has unknown value format")
                 direct_bins.append(records)
                 self.sources.append(records)

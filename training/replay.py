@@ -88,7 +88,7 @@ FORWARD = symmetry_maps()
 INVERSE = np.argsort(FORWARD, axis=1)
 
 
-def decode(records, symmetries=None):
+def decode(records, symmetries=None, soft_policy=True):
     """Decode an entire gathered batch; bitboards stay packed on disk."""
     n = len(records)
     bits = np.stack((records["player"], records["opponent"]), axis=1).astype("<u8", copy=False)
@@ -101,9 +101,10 @@ def decode(records, symmetries=None):
     if n and (np.any(totals <= 0) or np.any((records["temperature"] != 0) & (records["temperature"] != 1))):
         raise ValueError("invalid visits/temperature")
     policy = visits / totals
-    cold = records["temperature"] == 0
-    policy[cold] = 0
-    policy[np.flatnonzero(cold), visits[cold].argmax(axis=1)] = 1
+    if not soft_policy:
+        cold = records["temperature"] == 0
+        policy[cold] = 0
+        policy[np.flatnonzero(cold), visits[cold].argmax(axis=1)] = 1
     priors = records["priors"].copy()
     actions = records["action"].astype(np.int64)
     if symmetries is not None:
@@ -116,13 +117,14 @@ def decode(records, symmetries=None):
         policy = np.take_along_axis(policy, mapping, axis=1)
         priors = np.take_along_axis(priors, mapping, axis=1)
         actions = FORWARD[symmetries, actions]
-    margin_format = records["value_format"] == 1
+    margin_format = records["value_format"] >= 1
     margin = records["outcome"].astype(np.float32)
     margin[margin_format] /= 127.0
     wdl = np.sign(margin)
+    policy_mask = ((records["value_format"] != 2) & (legal.sum(axis=1) > 1)).astype(np.float32)
     return {"board": board.reshape(n, 2, 8, 8).astype(np.float32), "legal": legal, "policy": policy,
-            "wdl": wdl.reshape(n, 1), "margin": margin.reshape(n, 1), "priors": priors,
-            "action": actions, "game_id": records["game_id"].copy(), "ply": records["ply"].copy()}
+            "wdl": wdl.reshape(n, 1), "margin": margin.reshape(n, 1), "policy_mask": policy_mask,
+            "priors": priors, "action": actions, "game_id": records["game_id"].copy(), "ply": records["ply"].copy()}
 
 
 class Replay:
@@ -144,9 +146,9 @@ class Replay:
                 records = array[cursor:cursor + length]
                 value_format = records["value_format"]
                 outcomes = records["outcome"].astype(int)
-                if (np.any(records["game_id"] != game) or np.any(records["ply"] != np.arange(length))
-                        or np.any(value_format > 1) or np.any((value_format == 0) & (np.abs(outcomes) > 1))
-                        or np.any((value_format == 1) & (outcomes == -128))):
+                if (np.any(records["game_id"] != game) or np.any(records["ply"] != records["ply"][0] + np.arange(length))
+                        or np.any(value_format > 2) or np.any((value_format == 0) & (np.abs(outcomes) > 1))
+                        or np.any((value_format >= 1) & (outcomes == -128))):
                     raise ValueError("shard index/sample mismatch")
                 cursor += length
         self.indices = {"train": np.asarray(train, dtype=np.int64), "validation": np.asarray(validation, dtype=np.int64)}

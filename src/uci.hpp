@@ -5,6 +5,6 @@ namespace islay {
 
   int uci_loop();
 
-} // namespace islay
+}
 
-#endif // ISLAY_UCI_HPP
+#endif

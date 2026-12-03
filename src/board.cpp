@@ -1,6 +1,5 @@
 #include "board.hpp"
 
-#include <array>
 #include <cctype>
 
 namespace islay {
@@ -33,7 +32,7 @@ namespace islay {
       if (std::isspace(static_cast<unsigned char>(c)))
         continue;
       if (sq >= 64)
-        return false; // too many cells
+        return false;
       switch (c) {
         case 'X':
         case 'x':
@@ -50,12 +49,12 @@ namespace islay {
         case '_':
           break;
         default:
-          return false; // unknown glyph
+          return false;
       }
       ++sq;
     }
     if (sq != 64)
-      return false; // too few cells
+      return false;
 
     switch (static_cast<char>(std::toupper(static_cast<unsigned char>(stm)))) {
       case 'X':

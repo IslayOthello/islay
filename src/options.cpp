@@ -69,12 +69,12 @@ namespace islay {
                        "12",
                        {},
                        1,
-                       16,
+                       64,
                        [](Options &o, const std::string &v) {
                          try {
                            std::size_t parsed = 0;
                            const long  batch  = std::stol(v, &parsed);
-                           if (parsed != v.size() || batch < 1 || batch > 16)
+                           if (parsed != v.size() || batch < 1 || batch > 64)
                              return false;
                            o.mcts_batch = static_cast<int>(batch);
                            return true;

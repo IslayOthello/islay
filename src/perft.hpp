@@ -1,4 +1,3 @@
-// Bulk-counting perft; Othello passes consume one ply, Reversi stops.
 #ifndef ISLAY_PERFT_HPP
 #define ISLAY_PERFT_HPP
 
@@ -14,7 +13,6 @@ namespace islay {
 
   [[nodiscard]] std::uint64_t perft(const Board &b, int depth, Rule rule) noexcept;
 
-  // Full board key (raw or canonical) and depth are verified on every hit.
   class PerftTT {
   public:
     explicit PerftTT(std::size_t mib = 512) { resize(mib); }
@@ -32,15 +30,14 @@ namespace islay {
     struct Entry {
       Board         board;
       std::uint64_t nodes;
-      std::int32_t  depth; // 0 == empty slot (perft never probes depth < 3)
+      std::int32_t  depth;
     };
     std::vector<Entry> table_;
     std::size_t        mask_ = 0;
   };
 
-  // Clear `tt` before changing rules.
   [[nodiscard]] std::uint64_t perft_cached(const Board &b, int depth, PerftTT &tt, Rule rule) noexcept;
 
 } // namespace islay
 
-#endif // ISLAY_PERFT_HPP
+#endif

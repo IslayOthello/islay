@@ -33,7 +33,6 @@ namespace islay {
 
     bool close(double a, double b) { return std::abs(a - b) < 1e-6; }
 
-    // Test oracle only: never used to train or evaluate production searches.
     int exact_outcome(const Board &board) {
       auto moves = board.moves();
       if (!moves) {
@@ -124,7 +123,6 @@ namespace islay {
           !same_tree(baseline, mcts_search(start, Rule::Othello, evaluator, limits)))
         return false;
 
-      // With zero values/uniform priors, root exploration balances visits exactly.
       for (int i = 0; i < baseline.action_count; ++i) {
         if (baseline.actions[i].visits != 32 || baseline.actions[i].prior != 0.25f)
           return false;
@@ -175,7 +173,6 @@ namespace islay {
           return false;
       }
 
-      // Exactly one legal move, followed by a terminal win/loss.
       for (const Board board: {Board{1, 2}, Board{1, ~Bitboard{5}}}) {
         const auto result = mcts_search(board, Rule::Othello, evaluator, limits);
         if (!valid_result(board, result, limits) || result.best_move != 2 || result.evaluations != 1 ||
@@ -183,7 +180,6 @@ namespace islay {
           return false;
       }
 
-      // PASS -> c1 -> terminal. Both traversed edges must invert the value.
       const Board forced{2, 1};
       evaluator.output.value = 0.5f;
       limits.simulations     = 1;
@@ -202,7 +198,7 @@ namespace islay {
         return false;
 
       evaluator.output = {};
-      evaluator.output.logits.fill(10000); // occupied/illegal actions must not influence softmax
+      evaluator.output.logits.fill(10000);
       auto moves = start.moves();
       while (moves)
         evaluator.output.logits[pop_lsb(moves)] = -10000;
@@ -283,7 +279,6 @@ namespace islay {
           return false;
       }
 
-      // All phases and orientations, including late-game repeated terminal traversals.
       constexpr std::array<Board, 5> positions{{{240652910592ULL, 370411524ULL},
                                                 {141013910561792ULL, 2314885659704166404ULL},
                                                 {8024582863072280ULL, 2314986746359087110ULL},
@@ -340,7 +335,6 @@ namespace islay {
       if (checked < 32 || !draws || !mixed)
         return false;
 
-      // Subtree reuse verification
       {
         MctsTree    tree;
         const Board start = Board::start();
@@ -380,7 +374,6 @@ namespace islay {
           return false;
       }
 
-      // Batched MCTS verification
       {
         if (Options{}.mcts_batch != 12)
           return false;
@@ -395,7 +388,6 @@ namespace islay {
         if (!valid_result(start, batch_res, batch_limits) || batch_res.simulations != 64 || batch_eval.calls == 0)
           return false;
 
-        // Batched MemoryLimit reverts unexpanded sim virtual loss cleanly
         MctsLimits mem_limits = batch_limits;
         mem_limits.batch_size = 8;
         mem_limits.tree_bytes = 4096;
@@ -404,7 +396,6 @@ namespace islay {
             mem_res.simulations >= 64)
           return false;
 
-        // Verify invalid batch size rejected
         auto bad_limits       = batch_limits;
         bad_limits.batch_size = 0;
         bool rejected         = false;
@@ -427,7 +418,6 @@ namespace islay {
           return false;
       }
 
-      // Tactical bias verification (defaults false so trained NN priors are used unmodified)
       {
         if (MctsLimits{}.tactical_bias)
           return false;
@@ -437,7 +427,6 @@ namespace islay {
         bias_limits.simulations   = 0;
         bias_limits.tactical_bias = true;
 
-        // Position where corner move 0 is legal alongside moves 30 and 38
         Board corner_pos{0, 0};
         corner_pos.player   = square_bb(36) | square_bb(44);
         corner_pos.opponent = square_bb(27) | square_bb(18) | square_bb(9) | square_bb(37);
@@ -446,12 +435,10 @@ namespace islay {
         bias_limits.tactical_bias  = false;
         const auto unbiased_corner = mcts_search(corner_pos, Rule::Othello, bias_eval, bias_limits);
 
-        // Corner 0 should have elevated prior with tactical bias enabled
         if (biased_corner.network_priors[0] <= unbiased_corner.network_priors[0] ||
             !close(unbiased_corner.network_priors[0], 1.0f / 3.0f))
           return false;
 
-        // Position where X-square move 9 is legal with empty corner 0
         Board xsq_pos{0, 0};
         xsq_pos.player   = square_bb(27) | square_bb(28);
         xsq_pos.opponent = square_bb(18) | square_bb(35);
@@ -461,13 +448,11 @@ namespace islay {
         bias_limits.tactical_bias = false;
         const auto unbiased_xsq   = mcts_search(xsq_pos, Rule::Othello, bias_eval, bias_limits);
 
-        // X-square 9 should have reduced prior with tactical bias enabled
         if (biased_xsq.network_priors[9] >= unbiased_xsq.network_priors[9] ||
             !close(unbiased_xsq.network_priors[9], 1.0f / 3.0f))
           return false;
       }
 
-      // Q-aware early stop defaults on, and proven-loss roots pick the smallest proven loss margin
       {
         if (!MctsLimits{}.q_aware_early_stop || !Options{}.mcts_q_aware_stop ||
             MctsLimits{}.endgame_solver_empties != 16 || MctsLimits{}.endgame_margin_empties != 12)
@@ -489,16 +474,15 @@ namespace islay {
         const Board   forced_loss{0x03051b31103c02beULL, 0xf8f2e4ceefc3fd00ULL};
         TestEvaluator loss_eval;
         loss_eval.output.logits.fill(0.0f);
-        loss_eval.output.logits[6] = 20.0f; // heavily bias the worst (-20) loss so it leads in visits
+        loss_eval.output.logits[6] = 20.0f;
         MctsLimits loss_limits;
-        loss_limits.endgame_solver_empties = 2; // expand 3-empty children, solve grandchildren at <=2
+        loss_limits.endgame_solver_empties = 2;
         loss_limits.tactical_bias          = false;
         loss_limits.simulations            = 32;
         const auto loss_res                = mcts_search(forced_loss, Rule::Othello, loss_eval, loss_limits);
         if (!valid_result(forced_loss, loss_res, loss_limits) || loss_res.best_move != 0)
           return false;
 
-        // Hybrid solver: at empties in (endgame_margin_empties, endgame_solver_empties], WLD returns +-1.0
         MctsLimits wld_limits;
         wld_limits.endgame_solver_empties = 3;
         wld_limits.endgame_margin_empties = 2;
@@ -508,18 +492,17 @@ namespace islay {
         if (!valid_result(forced_loss, wld_res, wld_limits) || !close(wld_res.value, -1.0))
           return false;
 
-        // Direct root endgame solve: skips MCTS tree at <=16 empties for exact margin (0 NN calls),
-        // and uses 1 NN call to prioritize WLD moves at 17..18 empties (disabled when exploration != nullptr).
         MctsLimits root_mar_limits;
         root_mar_limits.root_endgame_empties = 18;
         root_mar_limits.simulations          = 64;
         TestEvaluator root_eval;
         const auto    root_mar_res = mcts_search(forced_loss, Rule::Othello, root_eval, root_mar_limits);
+        const int     fl_exact     = solve_exact_margin(forced_loss, 64 - forced_loss.count());
         if (!valid_result(forced_loss, root_mar_res, root_mar_limits) || root_mar_res.best_move != 0 ||
-            root_mar_res.evaluations != 0 || root_mar_res.simulations != 1 || root_eval.calls != 0)
+            root_mar_res.evaluations != 0 || root_mar_res.simulations != 1 || root_eval.calls != 0 ||
+            root_mar_res.exact_margin != fl_exact)
           return false;
 
-        // Self-play exploration bypasses direct root shortcut to preserve MCTS visit targets.
         RootExploration root_exp;
         root_exp.fraction    = 0.25f;
         const auto fl_status = game_status(forced_loss);
@@ -530,10 +513,10 @@ namespace islay {
         root_mar_limits.exploration = &root_exp;
         const auto selfplay_res     = mcts_search(forced_loss, Rule::Othello, root_eval, root_mar_limits);
         if (!valid_result(forced_loss, selfplay_res, root_mar_limits) || selfplay_res.simulations != 64 ||
-            root_eval.calls == 0)
+            root_eval.calls == 0 || selfplay_res.exact_margin != fl_exact ||
+            selfplay_res.actions[0].exact_margin == kNoExactMargin)
           return false;
 
-        // 17-empty direct root WLD solve uses 1 NN eval and returns exact optimal WLD move
         Board pos17 = start;
         rng         = 0x12345678ULL;
         while (64 - pos17.count() > 17) {

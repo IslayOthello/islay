@@ -44,13 +44,21 @@ int main(int argc, char **argv) {
       std::cout << "SELFPLAY TESTS PASSED\n";
       return 0;
     }
-    std::map<std::string, std::string> options{
-            {"--games", "1"},         {"--start", "0"},    {"--seed", "20260909"},
-            {"--simulations", "128"}, {"--fast-simulations", "0"}, {"--full-search-prob", "1.0"},
-            {"--batch-size", "1"},    {"--tree-mib", "8"}, {"--cache-mib", "16"},
-            {"--epsilon", "0.25"},    {"--alpha", "0.3"},  {"--temperature-plies", "16"},
-            {"--model", ""},          {"--verify", ""}};
-    std::map<std::string, bool> seen;
+    std::map<std::string, std::string> options{{"--games", "1"},
+                                               {"--start", "0"},
+                                               {"--seed", "20260909"},
+                                               {"--simulations", "128"},
+                                               {"--fast-simulations", "0"},
+                                               {"--full-search-prob", "1.0"},
+                                               {"--batch-size", "1"},
+                                               {"--tree-mib", "8"},
+                                               {"--cache-mib", "16"},
+                                               {"--epsilon", "0.25"},
+                                               {"--alpha", "0.3"},
+                                               {"--temperature-plies", "16"},
+                                               {"--model", ""},
+                                               {"--verify", ""}};
+    std::map<std::string, bool>        seen;
     for (int i = 1; i < argc; i += 2) {
       if (i + 1 == argc || !options.contains(argv[i]) || seen[argv[i]])
         throw std::invalid_argument("expected unique --option value pairs; use training/selfplay.py for generation");

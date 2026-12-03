@@ -15,34 +15,34 @@ namespace islay {
   enum class State : std::uint8_t { Fresh, Expanded, Terminal };
   enum class Proven : std::uint8_t { Unknown = 0, Win = 1, Loss = 2, Draw = 3 };
 
-  // Each child is also its incoming edge; siblings occupy one contiguous range.
   struct Node {
     std::uint64_t visits{};
-    double        value_sum{}; // parent-relative except the root, which is root-relative
+    double        value_sum{};
     float         prior{};
     Index         first_child{};
     std::uint8_t  action = NOMOVE;
     std::uint8_t  child_count{};
     float         terminal_value{};
-    State         state  = State::Fresh;
-    Proven        proven = Proven::Unknown;
+    State         state        = State::Fresh;
+    Proven        proven       = Proven::Unknown;
+    std::int8_t   exact_margin = kNoExactMargin;
   };
 
-  // Transposition entry for sharing evaluations & search guidance across branches
   struct alignas(16) MctsTTEntry {
-    std::uint64_t key         = 0; // hash_board(player, opponent)
-    float         q_value     = 0; // state-mover's perspective Q value
-    std::uint32_t visits      = 0; // visits seen on this board state
+    std::uint64_t key         = 0;
+    float         q_value     = 0;
+    std::uint32_t visits      = 0;
     std::uint8_t  best_action = NOMOVE;
-    std::uint8_t  valid       = 0;
-    std::uint16_t pad         = 0;
+    std::uint8_t  pad         = 0;
+    std::uint16_t gen         = 0;
   };
 
   struct MctsTree::Impl {
     std::vector<Node>              nodes;
     std::vector<MctsTTEntry>       tt;
     Board                          root_board{};
-    bool                           valid = false;
+    bool                           valid  = false;
+    std::uint16_t                  tt_gen = 0;
     std::array<float, kPolicySize> root_network_priors{};
   };
 
@@ -123,7 +123,8 @@ namespace islay {
     if (impl_) {
       impl_->nodes.clear();
       impl_->tt.clear();
-      impl_->valid = false;
+      impl_->valid  = false;
+      impl_->tt_gen = 0;
     }
   }
 
@@ -206,8 +207,9 @@ namespace islay {
         if (status.forced_pass)
           result_.actions[result_.action_count++].action = PASS;
         if (status.terminal()) {
-          result_.value  = status.value;
-          result_.reason = MctsStop::Terminal;
+          result_.value        = status.value;
+          result_.exact_margin = static_cast<std::int8_t>(popcount(board_.player) - popcount(board_.opponent));
+          result_.reason       = MctsStop::Terminal;
           if (tree_)
             tree_->clear();
         } else {
@@ -221,11 +223,10 @@ namespace islay {
               result_.reason = MctsStop::MemoryLimit;
               if (tree_)
                 tree_->clear();
-            } else if (try_solve_root_endgame(status, start)) {
+            } else if (try_solve_root_endgame(status)) {
               result_.elapsed_us = std::chrono::duration<double, std::micro>(MctsClock::now() - start).count();
               return result_;
             } else {
-              init_tt();
               bool reused = false;
               if (tree_ && tree_->can_reuse(board_)) {
                 constexpr Index kNone  = std::numeric_limits<Index>::max();
@@ -239,6 +240,7 @@ namespace islay {
                   reused             = true;
                 }
               }
+              init_tt(reused);
 
               if (!reused) {
                 thread_local std::vector<Node> tls_nodes;
@@ -330,8 +332,12 @@ namespace islay {
                 const auto now          = MctsClock::now();
                 const auto elapsed      = now - start;
                 const auto total_budget = limits_.deadline - start;
-                return n_best >= 4 * n_second && elapsed * 3 >= total_budget &&
-                       (!limits_.q_aware_early_stop || q_best - q_second >= 0.05);
+                if (n_best >= 4 * n_second && elapsed * 3 >= total_budget &&
+                    (!limits_.q_aware_early_stop || q_best - q_second >= 0.05)) {
+                  result_.reason = MctsStop::Deadline;
+                  return true;
+                }
+                return false;
               };
               const auto report_progress = [&] {
                 if (!limits_.progress || MctsClock::now() - last_progress < std::chrono::milliseconds(500))
@@ -346,14 +352,15 @@ namespace islay {
               };
 
               if (limits_.batch_size > 1) {
-                for (std::uint64_t i = 0; i < limits_.simulations; i += limits_.batch_size) {
-                  const int cur_batch = static_cast<int>(
-                          std::min(static_cast<std::uint64_t>(limits_.batch_size), limits_.simulations - i));
-                  if (interrupted() || !simulate_batch(cur_batch))
+                for (std::uint64_t i = 0; i < limits_.simulations;) {
+                  const std::uint64_t rem       = limits_.simulations - i;
+                  const int           cur_batch = static_cast<int>(std::min<std::uint64_t>(limits_.batch_size, rem));
+                  std::uint64_t       ran       = 0;
+                  if (interrupted() || !simulate_batch(cur_batch, rem, ran))
                     break;
+                  i += ran;
                   report_progress();
-                  if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) ||
-                      check_early_cutoff(i + cur_batch))
+                  if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) || check_early_cutoff(i))
                     break;
                 }
               } else {
@@ -394,21 +401,32 @@ namespace islay {
       MctsResult                result_;
       std::vector<MctsTTEntry> *tt_      = nullptr;
       std::size_t               tt_mask_ = 0;
+      std::uint16_t             tt_gen_  = 1;
 
-      void init_tt() {
+      void init_tt(bool keep_contents) {
+        std::uint16_t *gen_ptr = nullptr;
         if (tree_) {
-          tt_ = &tree_->impl()->tt;
+          tt_     = &tree_->impl()->tt;
+          gen_ptr = &tree_->impl()->tt_gen;
         } else {
           thread_local std::vector<MctsTTEntry> tls_tt;
-          tt_ = &tls_tt;
+          thread_local std::uint16_t            tls_tt_gen = 0;
+          tt_                                              = &tls_tt;
+          gen_ptr                                          = &tls_tt_gen;
         }
         const std::size_t mib   = std::max<std::size_t>(1, limits_.tree_bytes / (1024 * 1024));
         const std::size_t slots = tt_slots_for(mib, sizeof(MctsTTEntry));
         if (tt_->size() != slots) {
           tt_->assign(slots, MctsTTEntry{});
-        } else if (!tree_) {
-          std::fill(tt_->begin(), tt_->end(), MctsTTEntry{});
+          *gen_ptr = 1;
+        } else if (!keep_contents || *gen_ptr == 0) {
+          ++(*gen_ptr);
+          if (*gen_ptr == 0) {
+            std::fill(tt_->begin(), tt_->end(), MctsTTEntry{});
+            *gen_ptr = 1;
+          }
         }
+        tt_gen_  = *gen_ptr;
         tt_mask_ = slots - 1;
       }
 
@@ -417,7 +435,7 @@ namespace islay {
           return nullptr;
         const std::uint64_t key = hash_board(b.player, b.opponent);
         const auto         &e   = (*tt_)[key & tt_mask_];
-        if (e.valid && e.key == key)
+        if (e.gen == tt_gen_ && e.key == key)
           return &e;
         return nullptr;
       }
@@ -427,12 +445,12 @@ namespace islay {
           return;
         const std::uint64_t key = hash_board(b.player, b.opponent);
         auto               &e   = (*tt_)[key & tt_mask_];
-        if (!e.valid || e.key == key || visits >= e.visits) {
+        if (e.gen != tt_gen_ || e.key == key || visits >= e.visits) {
           e.key         = key;
           e.q_value     = q_val;
           e.visits      = visits;
           e.best_action = best_act;
-          e.valid       = 1;
+          e.gen         = tt_gen_;
         }
       }
 
@@ -474,6 +492,20 @@ namespace islay {
         }
       }
 
+      void update_exact_margin(Index parent) noexcept {
+        auto &node = nodes_[parent];
+        if (node.state != State::Expanded || node.child_count == 0 || node.exact_margin != kNoExactMargin)
+          return;
+        int best = std::numeric_limits<int>::min();
+        for (Index i = node.first_child; i < node.first_child + node.child_count; ++i) {
+          const auto cm = nodes_[i].exact_margin;
+          if (cm == kNoExactMargin)
+            return;
+          best = std::max(best, -static_cast<int>(cm));
+        }
+        node.exact_margin = static_cast<std::int8_t>(best);
+      }
+
       bool interrupted() {
         if (stop_.stop_requested()) {
           result_.reason = MctsStop::Cancelled;
@@ -486,7 +518,7 @@ namespace islay {
         return false;
       }
 
-      bool try_solve_root_endgame(const GameStatus &status, MctsClock::time_point start) {
+      bool try_solve_root_endgame(const GameStatus &status) {
         const int root_empties = 64 - board_.count();
         if (limits_.exploration || limits_.simulations == 0 || status.action_count() <= 1 ||
             root_empties > limits_.root_endgame_empties)
@@ -503,7 +535,6 @@ namespace islay {
                          : std::chrono::duration_cast<std::chrono::milliseconds>(limits_.deadline - now).count();
         };
         const std::int64_t time_left_ms = remaining_ms();
-        // Beyond endgame_solver_empties (17..18 empties), skip direct root solve if clock is very low.
         if (root_empties > limits_.endgame_solver_empties && time_left_ms < 100)
           return false;
 
@@ -517,10 +548,8 @@ namespace islay {
           Evaluation out;
           evaluator_.evaluate(std::span(&board_, 1), std::span(&out, 1), stop_);
           ++result_.evaluations;
-          if (interrupted()) {
-            (void) start;
+          if (interrupted())
             return true;
-          }
           validate_evaluation(out);
 
           std::array<Square, kPolicySize> actions{};
@@ -548,17 +577,19 @@ namespace islay {
         if (solved.best_move == NOMOVE)
           return false;
 
-        const double val    = solved.exact_margin ? static_cast<double>(margin_value(solved.score))
-                                                  : static_cast<double>(solved.score);
-        result_.best_move   = solved.best_move;
-        result_.value       = val;
-        result_.simulations = 1;
-        result_.pv[0]       = solved.best_move;
-        result_.pv_length   = 1;
+        const double val     = solved.exact_margin ? static_cast<double>(margin_value(solved.score))
+                                                   : static_cast<double>(solved.score);
+        result_.best_move    = solved.best_move;
+        result_.value        = val;
+        result_.exact_margin = solved.exact_margin ? static_cast<std::int8_t>(solved.score) : kNoExactMargin;
+        result_.simulations  = 1;
+        result_.pv[0]        = solved.best_move;
+        result_.pv_length    = 1;
         for (int i = 0; i < result_.action_count; ++i) {
           if (result_.actions[i].action == solved.best_move) {
-            result_.actions[i].visits = 1;
-            result_.actions[i].value  = val;
+            result_.actions[i].visits       = 1;
+            result_.actions[i].value        = val;
+            result_.actions[i].exact_margin = result_.exact_margin;
             break;
           }
         }
@@ -569,9 +600,14 @@ namespace islay {
       }
 
       float solve_endgame_leaf(Index index, const Board &board, int empties) noexcept {
-        const float leaf_val         = (empties <= limits_.endgame_margin_empties)
-                                               ? margin_value(solve_exact_margin(board, empties))
-                                               : static_cast<float>(solve_exact_wld(board, empties));
+        float leaf_val;
+        if (empties <= limits_.endgame_margin_empties) {
+          const int margin           = solve_exact_margin(board, empties);
+          leaf_val                   = margin_value(margin);
+          nodes_[index].exact_margin = static_cast<std::int8_t>(margin);
+        } else {
+          leaf_val = static_cast<float>(solve_exact_wld(board, empties));
+        }
         nodes_[index].state          = State::Terminal;
         nodes_[index].terminal_value = leaf_val;
         nodes_[index].proven         = proven_from_value(leaf_val);
@@ -583,6 +619,7 @@ namespace islay {
           nodes_[index].state          = State::Terminal;
           nodes_[index].terminal_value = static_cast<std::int8_t>(status.value);
           nodes_[index].proven         = proven_from_value(nodes_[index].terminal_value);
+          nodes_[index].exact_margin   = static_cast<std::int8_t>(popcount(board.player) - popcount(board.opponent));
           value                        = static_cast<float>(status.value);
           return true;
         }
@@ -602,7 +639,12 @@ namespace islay {
         if (interrupted())
           return false;
         validate_evaluation(output);
+        expand_node_from_eval(index, board, status, output);
+        value = network_value(output);
+        return true;
+      }
 
+      void expand_node_from_eval(Index index, const Board &board, const GameStatus &status, const Evaluation &output) {
         std::array<Square, kPolicySize> actions;
         int                             n     = 0;
         auto                            moves = status.moves;
@@ -611,34 +653,34 @@ namespace islay {
         if (status.forced_pass)
           actions[n++] = PASS;
 
+        auto logits = output.logits;
         if (limits_.tactical_bias && n > 1) {
           const Bitboard empty_bb = ~(board.player | board.opponent);
           for (int i = 0; i < n; ++i) {
             const Square   sq = actions[i];
             const Bitboard bb = square_bb(sq);
             if (bb & kCorners) {
-              output.logits[sq] += 1.5f;
+              logits[sq] += 1.5f;
             } else if (bb & kXSquares) {
               const Square corner = (sq == 9 ? 0 : sq == 14 ? 7 : sq == 49 ? 56 : 63);
               if (square_bb(corner) & empty_bb)
-                output.logits[sq] -= 2.0f;
+                logits[sq] -= 2.0f;
             }
           }
         }
 
-        // TT-guided prior initialization: if board state has a proven best action in TT, boost its logit
         const auto *tt_entry = probe_tt(board);
         if (tt_entry && tt_entry->best_action != NOMOVE && n > 1) {
           for (int i = 0; i < n; ++i) {
             if (actions[i] == tt_entry->best_action) {
-              output.logits[actions[i]] += 0.8f;
+              logits[actions[i]] += 0.8f;
               break;
             }
           }
         }
 
         std::array<float, kPolicySize> priors{};
-        softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), output.logits,
+        softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), logits,
                        std::span<float>(priors.data(), static_cast<std::size_t>(n)));
         const auto first = static_cast<Index>(nodes_.size());
         for (int i = 0; i < n; ++i) {
@@ -658,9 +700,32 @@ namespace islay {
         nodes_[index].first_child = first;
         nodes_[index].child_count = static_cast<std::uint8_t>(n);
         nodes_[index].state       = State::Expanded;
-        // Keep WDL as the primary search value; margin is a small calibration signal.
-        value = network_value(output);
-        return true;
+      }
+
+      void backprop_path(const std::array<Index, kMctsMaxPly + 1> &path,
+                         const std::array<Board, kMctsMaxPly + 1> &boards, int depth, float val) noexcept {
+        for (int i = depth; i > 0; --i) {
+          val        = -val;
+          auto &node = nodes_[path[i]];
+          ++node.visits;
+          node.value_sum += val;
+          update_proven(path[i]);
+          update_exact_margin(path[i]);
+          if (node.state == State::Expanded && node.visits >= 4 && node.child_count > 0) {
+            const Index best_child = most_visited(path[i]);
+            const float q_val      = static_cast<float>(node.value_sum / static_cast<double>(node.visits));
+            store_tt(boards[i], q_val, static_cast<std::uint32_t>(node.visits), nodes_[best_child].action);
+          }
+        }
+        ++nodes_[0].visits;
+        nodes_[0].value_sum += val;
+        update_proven(0);
+        update_exact_margin(0);
+        if (nodes_[0].state == State::Expanded && nodes_[0].visits >= 4 && nodes_[0].child_count > 0) {
+          const Index best_child = most_visited(0);
+          const float q_val      = static_cast<float>(nodes_[0].value_sum / static_cast<double>(nodes_[0].visits));
+          store_tt(board_, q_val, static_cast<std::uint32_t>(nodes_[0].visits), nodes_[best_child].action);
+        }
       }
 
       Index select(Index parent) const {
@@ -724,27 +789,7 @@ namespace islay {
         } else if (!expand(index, board, game_status(board), value)) {
           return false;
         }
-        for (int i = depth; i > 0; --i) {
-          value      = -value;
-          auto &node = nodes_[path[i]];
-          ++node.visits;
-          node.value_sum += value;
-          update_proven(path[i]);
-          // When an expanded node has accumulated reliable visits, record into MCTS TT
-          if (node.state == State::Expanded && node.visits >= 4 && node.child_count > 0) {
-            const Index best_child = most_visited(path[i]);
-            const float q_val      = static_cast<float>(node.value_sum / static_cast<double>(node.visits));
-            store_tt(boards[i], q_val, static_cast<std::uint32_t>(node.visits), nodes_[best_child].action);
-          }
-        }
-        ++nodes_[0].visits;
-        nodes_[0].value_sum += value;
-        update_proven(0);
-        if (nodes_[0].state == State::Expanded && nodes_[0].visits >= 4 && nodes_[0].child_count > 0) {
-          const Index best_child = most_visited(0);
-          const float q_val      = static_cast<float>(nodes_[0].value_sum / static_cast<double>(nodes_[0].visits));
-          store_tt(board_, q_val, static_cast<std::uint32_t>(nodes_[0].visits), nodes_[best_child].action);
-        }
+        backprop_path(path, boards, depth, value);
         return true;
       }
 
@@ -753,36 +798,47 @@ namespace islay {
         std::array<Board, kMctsMaxPly + 1> boards;
         int                                depth = 0;
         Board                              board;
-        Index                              leaf_index  = 0;
-        float                              value       = 0;
-        bool                               is_terminal = false;
-        bool                               needs_eval  = false;
-        int                                eval_idx    = -1;
+        Index                              leaf_index = 0;
+        bool                               needs_eval = false;
+        int                                eval_idx   = -1;
       };
 
-      bool simulate_batch(int b_size) {
+      bool simulate_batch(int target_evals, std::uint64_t max_sims, std::uint64_t &sims_ran) {
         thread_local std::array<PendingSim, 64> sims;
         int                                     active_sims   = 0;
         std::size_t                             pending_nodes = nodes_.size();
+        sims_ran                                              = 0;
 
-        std::vector<Board> eval_boards;
-        eval_boards.reserve(static_cast<std::size_t>(b_size));
+        thread_local std::vector<Board> eval_boards;
+        eval_boards.clear();
+        eval_boards.reserve(static_cast<std::size_t>(target_evals));
 
-        // 1. Selection with virtual loss
-        for (int s = 0; s < b_size; ++s) {
+        constexpr int       kMaxQueuedSims = 64;
+        const std::uint64_t sim_cap        = std::min<std::uint64_t>(
+                max_sims,
+                static_cast<std::uint64_t>(std::min(kMaxQueuedSims, std::max(target_evals, target_evals * 4))));
+
+        auto revert_vloss = [&](const PendingSim &sim) noexcept {
+          for (int i = sim.depth; i > 0; --i) {
+            auto &node = nodes_[sim.path[i]];
+            --node.visits;
+            node.value_sum += 1.0;
+          }
+        };
+
+        while (sims_ran < sim_cap && active_sims < kMaxQueuedSims &&
+               eval_boards.size() < static_cast<std::size_t>(target_evals)) {
           if (interrupted())
             break;
-          auto &sim       = sims[active_sims++];
-          sim.depth       = 0;
-          sim.path[0]     = 0;
-          sim.boards[0]   = board_;
-          sim.leaf_index  = 0;
-          sim.value       = 0;
-          sim.is_terminal = false;
-          sim.needs_eval  = false;
-          sim.eval_idx    = -1;
-          Board board     = board_;
-          Index index     = 0;
+          auto &sim      = sims[active_sims];
+          sim.depth      = 0;
+          sim.path[0]    = 0;
+          sim.boards[0]  = board_;
+          sim.leaf_index = 0;
+          sim.needs_eval = false;
+          sim.eval_idx   = -1;
+          Board board    = board_;
+          Index index    = 0;
 
           while (nodes_[index].state == State::Expanded && (index == 0 || nodes_[index].proven == Proven::Unknown)) {
             if (sim.depth == kMctsMaxPly)
@@ -798,176 +854,123 @@ namespace islay {
             node.value_sum -= 1.0;
           }
 
-          sim.board      = board;
-          sim.leaf_index = index;
-
           if (nodes_[index].state == State::Terminal || nodes_[index].proven != Proven::Unknown) {
-            sim.is_terminal = true;
-            sim.value       = static_cast<float>(nodes_[index].terminal_value);
-          } else {
-            const int empties = 64 - board.count();
-            if (index != 0 && empties <= limits_.endgame_solver_empties) {
-              sim.is_terminal = true;
-              sim.value       = solve_endgame_leaf(index, board, empties);
-            } else {
-              const auto status = game_status(board);
-              if (status.terminal()) {
-                nodes_[index].state          = State::Terminal;
-                nodes_[index].terminal_value = static_cast<std::int8_t>(status.value);
-                nodes_[index].proven         = proven_from_value(nodes_[index].terminal_value);
-                sim.is_terminal              = true;
-                sim.value                    = static_cast<float>(status.value);
-              } else {
-                int  existing_eval = -1;
-                bool same_node     = false;
-                for (int prev = 0; prev < active_sims - 1; ++prev) {
-                  if (sims[prev].eval_idx >= 0 && (sims[prev].leaf_index == index || sims[prev].board == board)) {
-                    existing_eval = sims[prev].eval_idx;
-                    if (sims[prev].leaf_index == index) {
-                      same_node = true;
-                      break;
-                    }
-                  }
-                }
-                const bool need_expand = (existing_eval < 0) || !same_node;
-                if (need_expand) {
-                  const auto count = static_cast<std::size_t>(status.action_count());
-                  if (count > nodes_.capacity() - pending_nodes) {
-                    for (int i = sim.depth; i > 0; --i) {
-                      auto &node = nodes_[sim.path[i]];
-                      --node.visits;
-                      node.value_sum += 1.0;
-                    }
-                    --active_sims;
-                    result_.reason = MctsStop::MemoryLimit;
-                    break;
-                  }
-                  pending_nodes += count;
-                }
-                if (existing_eval >= 0) {
-                  sim.eval_idx   = existing_eval;
-                  sim.needs_eval = !same_node;
-                } else {
-                  sim.needs_eval = true;
-                  sim.eval_idx   = static_cast<int>(eval_boards.size());
-                  eval_boards.push_back(board);
-                }
+            revert_vloss(sim);
+            backprop_path(sim.path, sim.boards, sim.depth, nodes_[index].terminal_value);
+            ++sims_ran;
+            continue;
+          }
+
+          const int empties = 64 - board.count();
+          if (index != 0 && empties <= limits_.endgame_solver_empties) {
+            const float val = solve_endgame_leaf(index, board, empties);
+            revert_vloss(sim);
+            backprop_path(sim.path, sim.boards, sim.depth, val);
+            ++sims_ran;
+            continue;
+          }
+
+          const auto status = game_status(board);
+          if (status.terminal()) {
+            nodes_[index].state          = State::Terminal;
+            nodes_[index].terminal_value = static_cast<std::int8_t>(status.value);
+            nodes_[index].proven         = proven_from_value(nodes_[index].terminal_value);
+            nodes_[index].exact_margin   = static_cast<std::int8_t>(popcount(board.player) - popcount(board.opponent));
+            revert_vloss(sim);
+            backprop_path(sim.path, sim.boards, sim.depth, static_cast<float>(status.value));
+            ++sims_ran;
+            continue;
+          }
+
+          int  existing_eval = -1;
+          bool same_node     = false;
+          for (int prev = 0; prev < active_sims; ++prev) {
+            if (sims[prev].eval_idx >= 0 && (sims[prev].leaf_index == index || sims[prev].board == board)) {
+              existing_eval = sims[prev].eval_idx;
+              if (sims[prev].leaf_index == index) {
+                same_node = true;
+                break;
               }
             }
           }
+
+          if (existing_eval < 0) {
+            Evaluation cached_out;
+            if (evaluator_.probe_cached(board, cached_out)) {
+              const auto count = static_cast<std::size_t>(status.action_count());
+              if (count > nodes_.capacity() - pending_nodes) {
+                revert_vloss(sim);
+                result_.reason = MctsStop::MemoryLimit;
+                break;
+              }
+              validate_evaluation(cached_out);
+              ++result_.evaluations;
+              revert_vloss(sim);
+              expand_node_from_eval(index, board, status, cached_out);
+              pending_nodes += count;
+              backprop_path(sim.path, sim.boards, sim.depth, network_value(cached_out));
+              ++sims_ran;
+              continue;
+            }
+          }
+
+          const bool need_expand = (existing_eval < 0) || !same_node;
+          if (need_expand) {
+            const auto count = static_cast<std::size_t>(status.action_count());
+            if (count > nodes_.capacity() - pending_nodes) {
+              revert_vloss(sim);
+              result_.reason = MctsStop::MemoryLimit;
+              break;
+            }
+            pending_nodes += count;
+          }
+          sim.board      = board;
+          sim.leaf_index = index;
+          if (existing_eval >= 0) {
+            sim.eval_idx   = existing_eval;
+            sim.needs_eval = !same_node;
+          } else {
+            sim.needs_eval = true;
+            sim.eval_idx   = static_cast<int>(eval_boards.size());
+            eval_boards.push_back(board);
+          }
+          ++active_sims;
+          ++sims_ran;
         }
 
-        if (active_sims == 0)
+        if (interrupted()) {
+          for (int s = 0; s < active_sims; ++s)
+            revert_vloss(sims[s]);
+          return false;
+        }
+        if (sims_ran == 0)
           return false;
 
-        // 2. Batch Evaluation
-        std::vector<Evaluation> eval_outputs(eval_boards.size());
         if (!eval_boards.empty()) {
+          thread_local std::vector<Evaluation> eval_outputs;
+          eval_outputs.resize(eval_boards.size());
           evaluator_.evaluate(eval_boards, eval_outputs, stop_);
           result_.evaluations += eval_boards.size();
           if (interrupted()) {
-            for (int s = 0; s < active_sims; ++s) {
-              for (int i = sims[s].depth; i > 0; --i) {
-                auto &node = nodes_[sims[s].path[i]];
-                --node.visits;
-                node.value_sum += 1.0;
-              }
-            }
+            for (int s = 0; s < active_sims; ++s)
+              revert_vloss(sims[s]);
             return false;
           }
           for (std::size_t i = 0; i < eval_outputs.size(); ++i)
             validate_evaluation(eval_outputs[i]);
-        }
 
-        // 3. Revert virtual loss, expand nodes and backpropagate true values
-        for (int s = 0; s < active_sims; ++s) {
-          auto &sim = sims[s];
-          for (int i = sim.depth; i > 0; --i) {
-            auto &node = nodes_[sim.path[i]];
-            --node.visits;
-            node.value_sum += 1.0;
-          }
-
-          if (sim.eval_idx >= 0) {
+          for (int s = 0; s < active_sims; ++s) {
+            auto &sim = sims[s];
+            revert_vloss(sim);
             const auto &out = eval_outputs[static_cast<std::size_t>(sim.eval_idx)];
-            sim.value       = network_value(out);
-
+            const float val = network_value(out);
             if (sim.needs_eval && nodes_[sim.leaf_index].state != State::Expanded) {
               const auto status = game_status(sim.board);
               const auto count  = static_cast<std::size_t>(status.action_count());
-              if (count <= nodes_.capacity() - nodes_.size()) {
-                std::array<Square, kPolicySize> actions;
-                int                             n     = 0;
-                auto                            moves = status.moves;
-                while (moves)
-                  actions[n++] = pop_lsb(moves);
-                if (status.forced_pass)
-                  actions[n++] = PASS;
-
-                auto logits = out.logits;
-                if (limits_.tactical_bias && n > 1) {
-                  const Bitboard empty_bb = ~(sim.board.player | sim.board.opponent);
-                  for (int i = 0; i < n; ++i) {
-                    const Square   sq = actions[i];
-                    const Bitboard bb = square_bb(sq);
-                    if (bb & kCorners) {
-                      logits[sq] += 1.5f;
-                    } else if (bb & kXSquares) {
-                      const Square corner = (sq == 9 ? 0 : sq == 14 ? 7 : sq == 49 ? 56 : 63);
-                      if (square_bb(corner) & empty_bb)
-                        logits[sq] -= 2.0f;
-                    }
-                  }
-                }
-
-                // TT-guided prior initialization: if board state has a proven best action in TT, boost its logit
-                const auto *tt_entry = probe_tt(sim.board);
-                if (tt_entry && tt_entry->best_action != NOMOVE && n > 1) {
-                  for (int i = 0; i < n; ++i) {
-                    if (actions[i] == tt_entry->best_action) {
-                      logits[actions[i]] += 0.8f;
-                      break;
-                    }
-                  }
-                }
-
-                std::array<float, kPolicySize> priors{};
-                softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), logits,
-                               std::span<float>(priors.data(), static_cast<std::size_t>(n)));
-                const auto first = static_cast<Index>(nodes_.size());
-                for (int i = 0; i < n; ++i) {
-                  Node child;
-                  child.action = static_cast<std::uint8_t>(actions[i]);
-                  child.prior  = priors[i];
-                  nodes_.push_back(child);
-                }
-                nodes_[sim.leaf_index].first_child = first;
-                nodes_[sim.leaf_index].child_count = static_cast<std::uint8_t>(n);
-                nodes_[sim.leaf_index].state       = State::Expanded;
-              }
+              if (count <= nodes_.capacity() - nodes_.size())
+                expand_node_from_eval(sim.leaf_index, sim.board, status, out);
             }
-          }
-
-          float val = sim.value;
-          for (int i = sim.depth; i > 0; --i) {
-            val        = -val;
-            auto &node = nodes_[sim.path[i]];
-            ++node.visits;
-            node.value_sum += val;
-            update_proven(sim.path[i]);
-            if (node.state == State::Expanded && node.visits >= 4 && node.child_count > 0) {
-              const Index best_child = most_visited(sim.path[i]);
-              const float q_val      = static_cast<float>(node.value_sum / static_cast<double>(node.visits));
-              store_tt(sim.boards[i], q_val, static_cast<std::uint32_t>(node.visits), nodes_[best_child].action);
-            }
-          }
-          ++nodes_[0].visits;
-          nodes_[0].value_sum += val;
-          update_proven(0);
-          if (nodes_[0].state == State::Expanded && nodes_[0].visits >= 4 && nodes_[0].child_count > 0) {
-            const Index best_child = most_visited(0);
-            const float q_val      = static_cast<float>(nodes_[0].value_sum / static_cast<double>(nodes_[0].visits));
-            store_tt(board_, q_val, static_cast<std::uint32_t>(nodes_[0].visits), nodes_[best_child].action);
+            backprop_path(sim.path, sim.boards, sim.depth, val);
           }
         }
 
@@ -988,17 +991,21 @@ namespace islay {
       }
 
       void collect() {
-        result_.nodes       = nodes_.size();
-        result_.simulations = nodes_[0].visits;
-        result_.pv_length   = 0;
+        result_.nodes        = nodes_.size();
+        result_.simulations  = nodes_[0].visits;
+        result_.pv_length    = 0;
+        result_.exact_margin = nodes_[0].exact_margin;
         if (nodes_[0].visits)
           result_.value = nodes_[0].value_sum / static_cast<double>(nodes_[0].visits);
         if (nodes_[0].state != State::Expanded)
           return;
         for (int i = 0; i < result_.action_count; ++i) {
-          const auto &child  = nodes_[nodes_[0].first_child + i];
+          const auto       &child       = nodes_[nodes_[0].first_child + i];
+          const std::int8_t child_exact = (child.exact_margin == kNoExactMargin)
+                                                  ? kNoExactMargin
+                                                  : static_cast<std::int8_t>(-child.exact_margin);
           result_.actions[i] = {child.action, child.prior, child.visits,
-                                child.visits ? child.value_sum / static_cast<double>(child.visits) : 0};
+                                child.visits ? child.value_sum / static_cast<double>(child.visits) : 0, child_exact};
         }
         bool all_root_terminal = nodes_[0].child_count > 0;
         for (Index c = 0; c < nodes_[0].child_count; ++c) {

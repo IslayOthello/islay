@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
-#include <iostream>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -20,8 +19,6 @@ namespace islay {
 
   namespace {
 
-    // Spatial shift for 8x8 plane with zero-padding.
-    // Tap order: dy in {-1, 0, 1}, dx in {-1, 0, 1} -> t = (dy + 1) * 3 + (dx + 1).
     ISLAY_FORCEINLINE void shift_plane(const float *src, float *dst, int dy, int dx) noexcept {
 #if defined(__ARM_NEON)
       const float32x4_t zero = vdupq_n_f32(0.0f);
@@ -39,13 +36,11 @@ namespace islay {
             vst1q_f32(out_row, v0);
             vst1q_f32(out_row + 4, v1);
           } else if (dx == -1) {
-            // Shift right by 1 element (pixel 0 becomes 0)
             const float32x4_t d0 = vextq_f32(zero, v0, 3);
             const float32x4_t d1 = vextq_f32(v0, v1, 3);
             vst1q_f32(out_row, d0);
             vst1q_f32(out_row + 4, d1);
-          } else { // dx == 1
-            // Shift left by 1 element (pixel 7 becomes 0)
+          } else {
             const float32x4_t d0 = vextq_f32(v0, v1, 1);
             const float32x4_t d1 = vextq_f32(v1, zero, 1);
             vst1q_f32(out_row, d0);
@@ -64,7 +59,6 @@ namespace islay {
 #endif
     }
 
-    // In-place vectorized ReLU
     ISLAY_FORCEINLINE void apply_relu(float *data, int count) noexcept {
       int i = 0;
 #if defined(__ARM_NEON)
@@ -79,7 +73,6 @@ namespace islay {
         data[i] = std::max(data[i], 0.0f);
     }
 
-    // In-place vectorized elementwise add: dst += src
     ISLAY_FORCEINLINE void add_inplace(float *dst, const float *src, int count) noexcept {
       int i = 0;
 #if defined(__ARM_NEON)
@@ -131,8 +124,6 @@ namespace islay {
     }
 #endif
 
-    // Fast packed Conv3x3 on 8x8 with bias
-    // w_packed layout: [cout / 4, cin, 9, 4]
     void conv3x3_bias_packed(const float *in, int cin, const float *w_packed, const float *b, float *out,
                              int cout) noexcept {
 #if defined(__ARM_NEON)
@@ -239,120 +230,6 @@ namespace islay {
 #endif
     }
 
-    // Vectorized Conv3x3 on 8x8 with bias (register-accumulated, zero memory store in inner loop)
-    [[maybe_unused]] void conv3x3_bias(const float *in, int cin, const float *w, const float *b, float *out,
-                                       int cout) noexcept {
-      alignas(64) thread_local float shifted[64 * 9 * 64];
-
-      // 1. Pre-shift all input channels
-      for (int ci = 0; ci < cin; ++ci) {
-#if defined(__ARM_NEON)
-        preshift_all_9(in + ci * 64, shifted + ci * 9 * 64);
-#else
-        const float *in_ci = in + ci * 64;
-        float       *s_ci  = shifted + ci * 9 * 64;
-        for (int t = 0; t < 9; ++t) {
-          const int dy = (t / 3) - 1;
-          const int dx = (t % 3) - 1;
-          shift_plane(in_ci, s_ci + t * 64, dy, dx);
-        }
-#endif
-      }
-
-      // 2. Accumulate with output channels in outer loop (keeps out in registers)
-#if defined(__ARM_NEON)
-      int co = 0;
-      for (; co + 4 <= cout; co += 4) {
-        const float *w0 = w + (co + 0) * cin * 9;
-        const float *w1 = w + (co + 1) * cin * 9;
-        const float *w2 = w + (co + 2) * cin * 9;
-        const float *w3 = w + (co + 3) * cin * 9;
-
-        const float32x4_t vb0 = vdupq_n_f32(b ? b[co + 0] : 0.0f);
-        const float32x4_t vb1 = vdupq_n_f32(b ? b[co + 1] : 0.0f);
-        const float32x4_t vb2 = vdupq_n_f32(b ? b[co + 2] : 0.0f);
-        const float32x4_t vb3 = vdupq_n_f32(b ? b[co + 3] : 0.0f);
-
-        float32x4_t a0[16], a1[16], a2[16], a3[16];
-        for (int v = 0; v < 16; ++v) {
-          a0[v] = vb0;
-          a1[v] = vb1;
-          a2[v] = vb2;
-          a3[v] = vb3;
-        }
-
-        for (int ci = 0; ci < cin; ++ci) {
-          const float *w_ci0 = w0 + ci * 9;
-          const float *w_ci1 = w1 + ci * 9;
-          const float *w_ci2 = w2 + ci * 9;
-          const float *w_ci3 = w3 + ci * 9;
-          const float *s_ci  = shifted + ci * 9 * 64;
-
-          for (int t = 0; t < 9; ++t) {
-            const float32x4_t vw0   = vdupq_n_f32(w_ci0[t]);
-            const float32x4_t vw1   = vdupq_n_f32(w_ci1[t]);
-            const float32x4_t vw2   = vdupq_n_f32(w_ci2[t]);
-            const float32x4_t vw3   = vdupq_n_f32(w_ci3[t]);
-            const float      *s_ptr = s_ci + t * 64;
-
-            for (int v = 0; v < 16; ++v) {
-              const float32x4_t s = vld1q_f32(s_ptr + v * 4);
-              a0[v]               = vfmaq_f32(a0[v], s, vw0);
-              a1[v]               = vfmaq_f32(a1[v], s, vw1);
-              a2[v]               = vfmaq_f32(a2[v], s, vw2);
-              a3[v]               = vfmaq_f32(a3[v], s, vw3);
-            }
-          }
-        }
-
-        for (int v = 0; v < 16; ++v) {
-          vst1q_f32(out + (co + 0) * 64 + v * 4, a0[v]);
-          vst1q_f32(out + (co + 1) * 64 + v * 4, a1[v]);
-          vst1q_f32(out + (co + 2) * 64 + v * 4, a2[v]);
-          vst1q_f32(out + (co + 3) * 64 + v * 4, a3[v]);
-        }
-      }
-
-      for (; co < cout; ++co) {
-        const float      *w_co = w + co * cin * 9;
-        const float32x4_t vb   = vdupq_n_f32(b ? b[co] : 0.0f);
-        float32x4_t       acc[16];
-        for (int v = 0; v < 16; ++v)
-          acc[v] = vb;
-
-        for (int ci = 0; ci < cin; ++ci) {
-          const float *w_ci = w_co + ci * 9;
-          const float *s_ci = shifted + ci * 9 * 64;
-          for (int t = 0; t < 9; ++t) {
-            const float32x4_t vw    = vdupq_n_f32(w_ci[t]);
-            const float      *s_ptr = s_ci + t * 64;
-            for (int v = 0; v < 16; ++v)
-              acc[v] = vfmaq_f32(acc[v], vld1q_f32(s_ptr + v * 4), vw);
-          }
-        }
-        for (int v = 0; v < 16; ++v)
-          vst1q_f32(out + co * 64 + v * 4, acc[v]);
-      }
-#else
-      for (int co = 0; co < cout; ++co) {
-        const float *w_co = w + co * cin * 9;
-        for (int p = 0; p < 64; ++p)
-          out[co * 64 + p] = b ? b[co] : 0.0f;
-        for (int ci = 0; ci < cin; ++ci) {
-          const float *w_ci = w_co + ci * 9;
-          const float *s_ci = shifted + ci * 9 * 64;
-          for (int t = 0; t < 9; ++t) {
-            const float  weight = w_ci[t];
-            const float *s_ptr  = s_ci + t * 64;
-            for (int p = 0; p < 64; ++p)
-              out[co * 64 + p] += s_ptr[p] * weight;
-          }
-        }
-      }
-#endif
-    }
-
-    // Vectorized Conv1x1 on 8x8 with bias
     void conv1x1_bias(const float *in, int cin, const float *w, const float *b, float *out, int cout) noexcept {
       for (int co = 0; co < cout; ++co) {
         float *out_co = out + co * 64;
@@ -384,7 +261,6 @@ namespace islay {
       }
     }
 
-    // Vectorized Linear (Dense) layer
     void linear(const float *in, int nin, const float *w, const float *b, float *out, int nout) noexcept {
       for (int i = 0; i < nout; ++i) {
         float        sum   = b ? b[i] : 0.0f;
@@ -406,10 +282,6 @@ namespace islay {
     }
 
   } // namespace
-
-  // ---------------------------------------------------------------------------
-  //  ModelWeights & FusedWeights initialization
-  // ---------------------------------------------------------------------------
 
   ModelWeights::ModelWeights() {
     conv_stem_w.resize(64 * 2 * 9);
@@ -605,20 +477,14 @@ namespace islay {
     val_fc2_b = src.fc_val2_b;
   }
 
-  // ---------------------------------------------------------------------------
-  //  NativeNeuralNet Implementation
-  // ---------------------------------------------------------------------------
-
   struct NativeNeuralNet::Impl {
-    // Scratch buffer for inference (reused, zero-allocation)
-    mutable std::vector<float> input_buf; // 2 * 64
-    mutable std::vector<float> trunk_buf1; // 64 * 64
-    mutable std::vector<float> trunk_buf2; // 64 * 64
-    mutable std::vector<float> pol_buf; // 2 * 64 = 128
-    mutable std::vector<float> val_buf; // 1 * 64 = 64
-    mutable std::vector<float> val_fc1_buf; // 64
+    mutable std::vector<float> input_buf;
+    mutable std::vector<float> trunk_buf1;
+    mutable std::vector<float> trunk_buf2;
+    mutable std::vector<float> pol_buf;
+    mutable std::vector<float> val_buf;
+    mutable std::vector<float> val_fc1_buf;
 
-    // Optimizer momentum buffers
     ModelWeights momentum;
 
     Impl() {
@@ -669,36 +535,28 @@ namespace islay {
     alignas(64) thread_local float v_conv[64];
     alignas(64) thread_local float v_fc1[64];
 
-    // 1. Encode board
     for (int sq = 0; sq < 64; ++sq) {
       in[sq]      = static_cast<float>((board.player >> sq) & 1);
       in[64 + sq] = static_cast<float>((board.opponent >> sq) & 1);
     }
 
-    // 2. Stem: Conv3x3 + Fused Bias -> ReLU
     conv3x3_bias_packed(in, 2, fused_.stem_w_packed.data(), fused_.stem_b.data(), x, 64);
     apply_relu(x, 64 * 64);
 
-    // 3. 8 ResBlocks
     for (int b = 0; b < kNumResBlocks; ++b) {
-      // conv1 -> relu
       conv3x3_bias_packed(x, 64, fused_.blocks[b].conv1_w_packed.data(), fused_.blocks[b].conv1_b.data(), y, 64);
       apply_relu(y, 64 * 64);
 
-      // conv2
       conv3x3_bias_packed(y, 64, fused_.blocks[b].conv2_w_packed.data(), fused_.blocks[b].conv2_b.data(), z, 64);
 
-      // skip add -> relu
       add_inplace(x, z, 64 * 64);
       apply_relu(x, 64 * 64);
     }
 
-    // 4. Policy Head: Conv1x1 (64->2) -> ReLU -> FC (128->65)
     conv1x1_bias(x, 64, fused_.pol_conv_w.data(), fused_.pol_conv_b.data(), p_conv, 2);
     apply_relu(p_conv, 128);
     linear(p_conv, 128, fused_.pol_fc_w.data(), fused_.pol_fc_b.data(), output.logits.data(), 65);
 
-    // 5. Value Head: Conv1x1 (64->1) -> ReLU -> FC1 (64->64) -> ReLU -> FC2 (64->1) -> Tanh
     conv1x1_bias(x, 64, fused_.val_conv_w.data(), fused_.val_conv_b.data(), v_conv, 1);
     apply_relu(v_conv, 64);
 
@@ -710,7 +568,6 @@ namespace islay {
     output.value  = std::tanh(v_raw[0]);
     output.margin = std::tanh(v_raw[1]);
 
-    // 6. Mask illegal moves
     if (mask_legal) {
       const auto status = game_status(board);
       for (int sq = 0; sq < 64; ++sq) {
@@ -729,10 +586,6 @@ namespace islay {
     for (std::size_t i = 0; i < boards.size(); ++i)
       evaluate_board(boards[i], outputs[i], mask_legal);
   }
-
-  // ---------------------------------------------------------------------------
-  //  Training & Optimizer Implementation
-  // ---------------------------------------------------------------------------
 
   NativeNeuralNet::TrainMetrics NativeNeuralNet::train_batch(std::span<const TrainingSample> batch,
                                                              const OptimizerConfig          &opt_cfg) {
@@ -767,8 +620,6 @@ namespace islay {
       zero_vec(weights.fc_val2_b);
     };
 
-    // Keep sample order within each chunk and reduce workers in a fixed order.
-    // This avoids synchronization in the hot path while keeping updates reproducible.
     const unsigned worker_count = static_cast<unsigned>(
             std::min<std::size_t>(B, std::max(1u, std::min(8u, std::thread::hardware_concurrency()))));
     std::vector<ModelWeights> worker_grads(worker_count);
@@ -779,7 +630,6 @@ namespace islay {
 
     const auto process_samples = [&](std::size_t begin, std::size_t end, ModelWeights &local_grads,
                                      float &local_pol_loss, float &local_val_loss) {
-      // Forward and Backward for each sample in this worker's disjoint chunk
       for (std::size_t s = begin; s < end; ++s) {
         const auto       &sample = batch[s];
         alignas(64) float in[2 * 64];
@@ -788,7 +638,6 @@ namespace islay {
           in[64 + sq] = static_cast<float>((sample.board.opponent >> sq) & 1);
         }
 
-        // Record forward activations
         alignas(64) float stem_out[64 * 64];
         conv3x3_bias_packed(in, 2, fused_.stem_w_packed.data(), fused_.stem_b.data(), stem_out, 64);
         apply_relu(stem_out, 64 * 64);
@@ -814,7 +663,6 @@ namespace islay {
           apply_relu(cur_x, 64 * 64);
         }
 
-        // Policy head forward
         alignas(64) float pol_conv[128];
         conv1x1_bias(cur_x, 64, fused_.pol_conv_w.data(), fused_.pol_conv_b.data(), pol_conv, 2);
         apply_relu(pol_conv, 128);
@@ -822,7 +670,6 @@ namespace islay {
         alignas(64) float logits[65];
         linear(pol_conv, 128, fused_.pol_fc_w.data(), fused_.pol_fc_b.data(), logits, 65);
 
-        // Value head forward
         alignas(64) float val_conv[64];
         conv1x1_bias(cur_x, 64, fused_.val_conv_w.data(), fused_.val_conv_b.data(), val_conv, 1);
         apply_relu(val_conv, 64);
@@ -836,8 +683,6 @@ namespace islay {
         const float pred_wdl    = std::tanh(val_raw[0]);
         const float pred_margin = std::tanh(val_raw[1]);
 
-        // --- Loss and Output Gradients with Legal Move Masking ---
-        // Policy Legal Mask & Softmax
         float max_l = -1e30f;
         for (int a = 0; a < 65; ++a) {
           const bool legal = (a < 64 && (sample.legal_moves & (Bitboard{1} << a))) || (a == 64 && sample.forced_pass);
@@ -871,7 +716,6 @@ namespace islay {
         }
         local_pol_loss += cur_pol_loss;
 
-        // WDL drives move selection; margin is a lower-weight calibration target.
         constexpr float kWdlLossWeight    = 1.0f;
         constexpr float kMarginLossWeight = 0.25f;
         const float     wdl_diff          = pred_wdl - sample.target_wdl;
@@ -880,8 +724,6 @@ namespace islay {
         const float d_val_raw[2] = {2.0f * kWdlLossWeight * wdl_diff * (1.0f - pred_wdl * pred_wdl),
                                     2.0f * kMarginLossWeight * margin_diff * (1.0f - pred_margin * pred_margin)};
 
-        // --- Backward through Value Head ---
-        // FC2: val_raw = W * val_fc1 + b
         for (int head = 0; head < 2; ++head) {
           for (int i = 0; i < 64; ++i)
             local_grads.fc_val2_w[head * 64 + i] += d_val_raw[head] * val_fc1[i];
@@ -894,7 +736,6 @@ namespace islay {
           d_val_fc1[i] = (val_fc1[i] > 0.0f ? sum : 0.0f);
         }
 
-        // FC1: val_fc1 = W * val_conv + b
         for (int o = 0; o < 64; ++o) {
           local_grads.fc_val1_b[o] += d_val_fc1[o];
           for (int i = 0; i < 64; ++i)
@@ -909,7 +750,6 @@ namespace islay {
           d_val_conv[i] = (val_conv[i] > 0.0f ? sum : 0.0f);
         }
 
-        // Conv 1x1: val_conv = W * cur_x + b
         for (int ci = 0; ci < 64; ++ci) {
           float sum = 0.0f;
           for (int p = 0; p < 64; ++p)
@@ -925,8 +765,6 @@ namespace islay {
             d_trunk[ci * 64 + p] = d_val_conv[p] * fused_.val_conv_w[ci];
         }
 
-        // --- Backward through Policy Head ---
-        // FC: logits = W * pol_conv + b
         for (int o = 0; o < 65; ++o) {
           local_grads.fc_pol_b[o] += d_logits[o];
           for (int i = 0; i < 128; ++i)
@@ -941,7 +779,6 @@ namespace islay {
           d_pol_conv[i] = (pol_conv[i] > 0.0f ? sum : 0.0f);
         }
 
-        // Conv 1x1: pol_conv (2x64) = W (2x64) * cur_x (64x64) + b
         for (int co = 0; co < 2; ++co) {
           for (int ci = 0; ci < 64; ++ci) {
             float sum = 0.0f;
@@ -953,7 +790,6 @@ namespace islay {
             local_grads.bn_pol_beta[co] += d_pol_conv[co * 64 + p];
         }
 
-        // Add to d_trunk
         for (int ci = 0; ci < 64; ++ci) {
           for (int p = 0; p < 64; ++p) {
             d_trunk[ci * 64 + p] += d_pol_conv[0 * 64 + p] * fused_.pol_conv_w[0 * 64 + ci] +
@@ -961,18 +797,14 @@ namespace islay {
           }
         }
 
-        // --- Backward through 8 ResBlocks ---
         for (int b = kNumResBlocks - 1; b >= 0; --b) {
-          // d_trunk is gradient at output of block b
           for (int i = 0; i < 64 * 64; ++i)
             if (cur_x[i] <= 0.0f)
               d_trunk[i] = 0.0f;
 
-          // Skip connection branch: d_skip = d_trunk
           alignas(64) float d_conv2_out[64 * 64];
           std::memcpy(d_conv2_out, d_trunk, 64 * 64 * sizeof(float));
 
-          // Conv2 backward
           alignas(64) float d_conv1_out[64 * 64];
           std::memset(d_conv1_out, 0, 64 * 64 * sizeof(float));
 
@@ -994,12 +826,10 @@ namespace islay {
             }
           }
 
-          // Conv2 input gradient (d_conv1_out) using inverted shifts
           for (int co = 0; co < 64; ++co) {
             const float *dy_c = d_conv2_out + co * 64;
             for (int t = 0; t < 9; ++t) {
               alignas(64) float shifted_dy[64];
-              // Inverted tap: -(dy, dx)
               shift_plane(dy_c, shifted_dy, -((t / 3) - 1), -((t % 3) - 1));
               for (int ci = 0; ci < 64; ++ci) {
                 const float w    = fused_.blocks[b].conv2_w[(co * 64 + ci) * 9 + t];
@@ -1010,12 +840,10 @@ namespace islay {
             }
           }
 
-          // ReLU backward on conv1 output
           for (int i = 0; i < 64 * 64; ++i)
             if (res_acts[b].conv1_out[i] <= 0.0f)
               d_conv1_out[i] = 0.0f;
 
-          // Conv1 backward
           alignas(64) float d_in_x[64 * 64];
           std::memset(d_in_x, 0, 64 * 64 * sizeof(float));
 
@@ -1050,11 +878,9 @@ namespace islay {
             }
           }
 
-          // Add residual skip gradient: d_trunk_prev = d_in_x + d_trunk
           add_inplace(d_trunk, d_in_x, 64 * 64);
         }
 
-        // --- Backward through Stem ---
         for (int i = 0; i < 64 * 64; ++i)
           if (stem_out[i] <= 0.0f)
             d_trunk[i] = 0.0f;
@@ -1119,7 +945,6 @@ namespace islay {
       total_val_loss += worker_val_loss[worker];
     }
 
-    // Average gradients over batch
     const float inv_B      = 1.0f / static_cast<float>(B);
     const auto  scale_grad = [inv_B](std::vector<float> &g) {
       for (auto &x: g)
@@ -1140,7 +965,6 @@ namespace islay {
     scale_grad(grads.fc_val2_w);
     scale_grad(grads.fc_val2_b);
 
-    // Compute Global Gradient L2 Norm
     double     sum_sq   = 0.0;
     const auto acc_norm = [&sum_sq](const std::vector<float> &g) {
       for (float x: g)
@@ -1162,12 +986,10 @@ namespace islay {
 
     const float grad_norm = static_cast<float>(std::sqrt(sum_sq));
 
-    // Gradient clipping
     float clip_scale = 1.0f;
     if (grad_norm > opt_cfg.grad_clip && grad_norm > 0.0f)
       clip_scale = opt_cfg.grad_clip / grad_norm;
 
-    // SGD Update with Momentum and Weight Decay
     const auto sgd_step = [&](std::vector<float> &w, const std::vector<float> &g, std::vector<float> &v) {
       if (v.size() != w.size())
         v.assign(w.size(), 0.0f);
@@ -1193,7 +1015,6 @@ namespace islay {
     sgd_step(weights_.fc_val2_w, grads.fc_val2_w, impl_->momentum.fc_val2_w);
     sgd_step(weights_.fc_val2_b, grads.fc_val2_b, impl_->momentum.fc_val2_b);
 
-    // Update fused weights for subsequent inference
     update_fused_weights();
     ++training_steps_;
 
@@ -1204,10 +1025,6 @@ namespace islay {
             grad_norm,
     };
   }
-
-  // ---------------------------------------------------------------------------
-  //  Serialization (.bin format)
-  // ---------------------------------------------------------------------------
 
   void NativeNeuralNet::save(const std::string &path, std::uint64_t training_steps, bool use_ema) const {
     std::ofstream out(path, std::ios::binary);
@@ -1323,7 +1140,7 @@ namespace islay {
     read_vec(weights_.fc_val1_b);
     if (version == 1) {
       std::array<float, 64> wdl_weights{};
-      float                wdl_bias = 0.0f;
+      float                 wdl_bias = 0.0f;
       in.read(reinterpret_cast<char *>(wdl_weights.data()), sizeof(wdl_weights));
       in.read(reinterpret_cast<char *>(&wdl_bias), sizeof(wdl_bias));
       std::copy(wdl_weights.begin(), wdl_weights.end(), weights_.fc_val2_w.begin());
@@ -1339,10 +1156,6 @@ namespace islay {
     ema_initialized_ = true;
     update_fused_weights();
   }
-
-  // ---------------------------------------------------------------------------
-  //  NativeNeuralEvaluator Adapter
-  // ---------------------------------------------------------------------------
 
   NativeNeuralEvaluator::NativeNeuralEvaluator(std::shared_ptr<NativeNeuralNet> net, bool mask_legal) :
       net_(std::move(net)), mask_legal_(mask_legal) {}
@@ -1360,17 +1173,12 @@ namespace islay {
     return "native-simd b8c64-v2 training_steps " + std::to_string(net_->training_steps());
   }
 
-  // ---------------------------------------------------------------------------
-  //  Selftest
-  // ---------------------------------------------------------------------------
-
   bool nn_selftest() {
     try {
       NativeNeuralNet net;
       if (net.weights().total_trainable_params() != kNumParams)
         return false;
 
-      // 1. Shift plane check
       alignas(64) float src[64];
       for (int i = 0; i < 64; ++i)
         src[i] = static_cast<float>(i + 1);
@@ -1381,7 +1189,7 @@ namespace islay {
         if (dst[i] != src[i])
           return false;
 
-      shift_plane(src, dst, 0, -1); // shift right by 1
+      shift_plane(src, dst, 0, -1);
       for (int y = 0; y < 8; ++y) {
         if (dst[y * 8] != 0.0f)
           return false;
@@ -1390,7 +1198,7 @@ namespace islay {
             return false;
       }
 
-      shift_plane(src, dst, 0, 1); // shift left by 1
+      shift_plane(src, dst, 0, 1);
       for (int y = 0; y < 8; ++y) {
         if (dst[y * 8 + 7] != 0.0f)
           return false;
@@ -1399,7 +1207,6 @@ namespace islay {
             return false;
       }
 
-      // 2. Forward evaluate check
       const Board start = Board::start();
       Evaluation  out;
       net.evaluate_board(start, out, true);
@@ -1414,13 +1221,11 @@ namespace islay {
           if (out.logits[sq] <= -1e8f || !std::isfinite(out.logits[sq]))
             return false;
         } else {
-          // Must be masked
           if (out.logits[sq] > -1e8f)
             return false;
         }
       }
 
-      // 3. Training step check
       TrainingSample sample;
       sample.board       = start;
       sample.legal_moves = status.moves;
@@ -1441,7 +1246,6 @@ namespace islay {
       Evaluation out_trained;
       net.evaluate_board(start, out_trained, true);
 
-      // 4. Save and reload check
       const std::string tmp_path = "_test_weights.bin";
       net.save(tmp_path, 42);
       NativeNeuralNet reloaded(tmp_path);

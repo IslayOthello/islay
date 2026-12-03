@@ -92,13 +92,19 @@ End-of-file has the same effect. To obtain a result before exiting, send `stop` 
 Synchronous self-play data generation command for neural network training:
 
 ```text
-datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [batch <N>] [output <path>] [threads <T>] [seed <S>] [cache <MiB>] [coreml|no-coreml] [resume]
+datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [adjudicate <E>] [no-prune] [openings <path>] [opening-prob <P>] [batch <N>] [output <path>] [threads <T>] [seed <S>] [cache <MiB>] [coreml|no-coreml] [resume]
 ```
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `games` | integer | `10` | Target total number of self-play games in `output` |
-| `sims` | integer | `64` | MCTS simulations per move |
+| `sims` | integer | `64` | MCTS simulations per full-search move |
+| `fast` / `fast-sims` | integer | `0` | Fast MCTS simulation budget for Playout Cap Randomization (`0` disables); fast-search records train value/margin only (`value_format=2`) |
+| `full-prob` | float | `1.0` | Probability (`0 < P <= 1`) of running a full search when `fast > 0` |
+| `adjudicate` | integer | `12` | Solve exact disc margin directly at `<= E` empties (`0..14`; `0` plays out to terminal) |
+| `no-prune` | flag | off | Disable Dirichlet noise Policy Target Pruning at root |
+| `openings` | string | `<empty>` | Optional opening book (`fen ...` or move-sequence lines) mixed with `startpos` |
+| `opening-prob` | float | `0.75` | Probability of drawing from `openings` when provided (`0..1`) |
 | `output` | string | `data.bin` | Output path for binary replay records (560 bytes/sample) |
 | `batch` | integer | `16` | MCTS leaves evaluated together (`1` to `64`); use `1` for the previous sequential search |
 | `threads` | integer | hardware cores | Number of parallel worker threads |

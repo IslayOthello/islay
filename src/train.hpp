@@ -77,7 +77,6 @@ namespace islay {
     explicit AlphaZeroTrainer(const PipelineConfig &config);
     ~AlphaZeroTrainer();
 
-    // Run training (offline from dataset_file or online self-play + training)
     void run(ProgressCallback on_progress = nullptr);
     void stop();
 
@@ -100,4 +99,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_TRAIN_HPP
+#endif

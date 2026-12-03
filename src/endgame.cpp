@@ -29,9 +29,6 @@ namespace islay {
       Entry recent{};
     };
 
-    // Per-thread 16 MiB 2-way cluster transposition tables = 524,288 buckets of 32 bytes.
-    // Endgame solving is used by concurrent self-play workers; a shared table
-    // would introduce races or require a lock on every probe and store.
     constexpr std::size_t kEndgameTTBuckets = 524288;
 
     using WldTTEntry     = EndgameTTEntry<-2, 2>;
@@ -100,7 +97,6 @@ namespace islay {
       return occ & ~(ep | em);
     }
 
-    // Exact conservative subset of `p` discs that can never be flipped in any legal continuation.
     [[nodiscard]] Bitboard exact_stable_discs(Bitboard p, Bitboard occ) noexcept {
       const Bitboard fh     = full_ranks(occ) | kFileA | kFileH;
       const Bitboard fv     = full_files(occ) | kRank1 | kRank8;
@@ -121,7 +117,6 @@ namespace islay {
       }
     }
 
-    // Branchless bitmask of quadrants with an odd number of empty squares.
     [[nodiscard]] ISLAY_FORCEINLINE Bitboard fast_odd_quadrants(Bitboard empty_bb) noexcept {
       Bitboard q = empty_bb ^ (empty_bb >> 2);
       q ^= q >> 1;
@@ -134,7 +129,6 @@ namespace islay {
 
     template<bool IsMargin>
     ISLAY_FORCEINLINE int solve1_at(const Board &b, Square e) noexcept {
-      // At 1 empty square, p + o == 63, so one popcount suffices.
       const int      p  = popcount(b.player);
       const Bitboard pf = flip(e, b.player, b.opponent);
       if (pf != 0) {
@@ -390,8 +384,6 @@ namespace islay {
         return -solve_exact_impl<IsMargin>(nb, nb.moves(), -beta, -alpha, empties - 1);
       }
 
-      // Conservative static stability cutoffs / bound tightening at empties >= 8.
-      // Shallow subtrees (empties <= 6..7) are faster without stability/TT RAM overhead.
       constexpr int kStabilityMinEmpties = 8;
       constexpr int kTtMinEmpties        = 7;
 
@@ -528,9 +520,6 @@ namespace islay {
             best_sq = sq;
           }
         } else {
-          // Fastest-first ordering + ETC + parity/frontier/corner-safety tie-breakers.
-          // Keeping corners in the unified fastest-first ordering (rather than forcing them
-          // unconditionally before low-mobility replies) halves WLD/margin nodes.
           const Bitboard empty_bb = ~(b.player | b.opponent);
           const Bitboard odd_q    = fast_odd_quadrants(empty_bb);
           const Bitboard emp_nbrs = empties >= 9 ? dilate8(empty_bb) : 0;
@@ -588,12 +577,10 @@ namespace islay {
               const int      opp_corner   = (nb_moves & kCorners) ? 4 : 0;
               int            adj_penalty  = 0;
               if (kXSquares & sbb) {
-                // X-squares: {9->0, 14->7, 49->56, 54->63}
                 const Square c = (sq == 9 ? 0 : sq == 14 ? 7 : sq == 49 ? 56 : 63);
                 if (square_bb(c) & empty_bb)
                   adj_penalty = 8;
               } else if (kCSquares & sbb) {
-                // C-squares: {1,8}->0, {6,15}->7, {48,57}->56, {55,62}->63
                 const Square c = (sq == 1 || sq == 8 ? 0 : sq == 6 || sq == 15 ? 7 : sq == 48 || sq == 57 ? 56 : 63);
                 if (square_bb(c) & empty_bb)
                   adj_penalty = 4;
@@ -609,7 +596,6 @@ namespace islay {
             }
           }
 
-          // Lazy selection avoids sorting trailing moves on fail-high cutoffs.
           for (int i = 0; i < count; ++i) {
             int best_idx = i;
             for (int j = i + 1; j < count; ++j) {
@@ -646,7 +632,6 @@ namespace islay {
       return alpha;
     }
 
-    // Unpruned minimax reference oracles used solely for self-testing.
     int reference_exact_outcome(const Board &board) {
       auto moves = board.moves();
       if (!moves) {
@@ -673,7 +658,6 @@ namespace islay {
       return best;
     }
 
-    // Verify all discs marked stable by exact_stable_discs stay invariant across random continuations.
     bool verify_stability_soundness(const Board &b, Bitboard s_pla, Bitboard s_opp, std::uint64_t &rng) {
       for (int playout = 0; playout < 16; ++playout) {
         Board cur      = b;
@@ -769,6 +753,23 @@ namespace islay {
       int    beta       = IsMargin ? 65 : 1;
       int    best_score = IsMargin ? -65 : -2;
       Square best_sq    = cands[0].sq;
+      if constexpr (IsMargin) {
+        if (empties >= 8) {
+          const int wld = solve_exact_wld(b, empties);
+          if (wld == 0) {
+            for (int i = 0; i < cnt; ++i) {
+              const int sc = -solve_exact_impl<false>(cands[i].nb, cands[i].nb_moves, -1, 0, empties - 1);
+              if (sc >= 0)
+                return {cands[i].sq, 0, true};
+            }
+          } else if (wld > 0) {
+            alpha      = 0;
+            best_score = 0;
+          } else {
+            beta = 0;
+          }
+        }
+      }
       for (int i = 0; i < cnt; ++i) {
         int sc;
         if (i == 0 || alpha + 1 >= beta) {
@@ -810,7 +811,23 @@ namespace islay {
   int solve_exact_margin(const Board &board, int empties) noexcept {
     if (empties <= 0)
       return terminal_value<true>(board);
-    return solve_exact_impl<true>(board, board.moves(), -65, 65, empties);
+    const Bitboard moves = board.moves();
+    if (empties < 8)
+      return solve_exact_impl<true>(board, moves, -65, 65, empties);
+    const int wld = solve_exact_wld(board, empties);
+    if (wld == 0)
+      return 0;
+    int lo = (wld > 0) ? 1 : -64;
+    int hi = (wld > 0) ? 64 : -1;
+    while (lo < hi) {
+      const int mid = lo + (hi - lo + 1) / 2;
+      const int sc  = solve_exact_impl<true>(board, moves, mid - 1, mid, empties);
+      if (sc >= mid)
+        lo = std::min(hi, sc);
+      else
+        hi = std::max(lo, std::min(mid - 1, sc));
+    }
+    return lo;
   }
 
   RootEndgameResult solve_root_endgame(const Board &board, int empties, bool want_margin,
@@ -821,12 +838,10 @@ namespace islay {
 
   bool endgame_selftest() {
     clear_endgame_tt();
-    // 1. Edge case: full board
     const Board full{0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL};
     if (solve_exact_wld(full, 0) != 0 || solve_exact_margin(full, 0) != 0)
       return false;
 
-    // 2. Play out deterministic pseudo-random games to 1..8 empties and verify against reference
     std::uint64_t rng     = 20260910;
     int           checked = 0, wins = 0, draws = 0, losses = 0;
 
@@ -835,7 +850,7 @@ namespace islay {
       rng ^= rng << 13;
       rng ^= rng >> 7;
       rng ^= rng << 17;
-      const int target_empties = 1 + static_cast<int>(rng % 8); // 1..8 (exercises TT + ETC at 8)
+      const int target_empties = 1 + static_cast<int>(rng % 8);
 
       while (64 - b.count() > target_empties) {
         Bitboard moves = b.moves();
@@ -891,9 +906,39 @@ namespace islay {
       }
     }
 
-    // Ensure we covered all 3 outcomes across diverse positions
     if (checked < 100 || !wins || !draws || !losses)
       return false;
+
+    for (int trial = 0; trial < 8; ++trial) {
+      Board b = Board::start();
+      while (64 - b.count() > 10) {
+        Bitboard moves = b.moves();
+        if (!moves) {
+          if (!b.passed().has_moves())
+            break;
+          b = b.passed();
+          continue;
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const int count = popcount(moves);
+        int       pick  = static_cast<int>(rng % static_cast<std::uint64_t>(count));
+        Square    sq    = 0;
+        for (int i = 0; i <= pick; ++i)
+          sq = pop_lsb(moves);
+        b = b.play(sq);
+      }
+      const int e10 = 64 - b.count();
+      if (e10 >= 8 && e10 <= 10) {
+        clear_endgame_tt();
+        const int m_fast = solve_exact_margin(b, e10);
+        clear_endgame_tt();
+        const int m_full = solve_exact_impl<true>(b, b.moves(), -65, 65, e10);
+        if (m_fast != m_full)
+          return false;
+      }
+    }
 
     return true;
   }

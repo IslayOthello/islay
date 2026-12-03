@@ -1,4 +1,3 @@
-// Adapted from Edax-reversi move generation and ppfill flip kernels (GPLv3).
 #include "movegen.hpp"
 
 #include <array>
@@ -6,7 +5,6 @@
 
 #include "common.hpp"
 
-// M3: integer+NEON hybrid won; full NEON regressed.
 #if defined(__AVX2__)
 #define ISLAY_MOVEGEN_AVX2 1
 #elif defined(__ARM_NEON) && defined(ISLAY_USE_NEON)
@@ -21,7 +19,6 @@
 #include <arm_neon.h>
 #endif
 
-// Batched perft uses x86 intrinsics independently of the per-board backend.
 #if defined(ISLAY_BATCH_PERFT) && (defined(__AVX2__) || defined(__AVX512F__))
 #include <immintrin.h>
 #endif
@@ -29,16 +26,13 @@
 namespace islay {
   namespace {
 
-    // Files b..g block row wrapping.
     constexpr Bitboard kInner = 0x7E7E7E7E7E7E7E7EULL;
 
-    // Directions 0..3 increase bit index; 4..7 decrease it.
     constexpr std::array<int, 8> kDr{0, 1, 1, 1, 0, -1, -1, -1};
     constexpr std::array<int, 8> kDf{1, 0, 1, -1, -1, 0, -1, 1};
 
-    // Per-square rays, excluding the source square.
     struct alignas(64) MaskTable {
-      std::array<std::array<Bitboard, 8>, 66> m; // 64 squares + PASS + NOMOVE (zero)
+      std::array<std::array<Bitboard, 8>, 66> m;
     };
 
     constexpr Bitboard reverse_bits_constexpr(Bitboard b) noexcept {
@@ -81,8 +75,6 @@ namespace islay {
 
     constexpr MaskTable MASKS = make_masks();
 
-    // Selftest oracle.
-
     [[nodiscard]] Bitboard flip_reference(Square sq, Bitboard p, Bitboard o) noexcept {
       Bitboard  flipped = 0;
       const int r0      = sq >> 3;
@@ -122,7 +114,6 @@ namespace islay {
       return moves;
     }
 
-    // Edax one-stage parallel prefix in both directions.
     [[nodiscard]] ISLAY_FORCEINLINE Bitboard some_moves_scalar(Bitboard p, Bitboard mask, int dir) noexcept {
       const int d2 = dir + dir;
       Bitboard  fl = mask & (p << dir);
@@ -130,7 +121,6 @@ namespace islay {
       fl |= mask & (fl << dir);
       fr |= mask & (fr >> dir);
       const Bitboard ml = mask & (mask << dir);
-      // Shifted ml saves one AND; discarded bits cannot reach fr >> d2.
       const Bitboard mr = ml >> dir;
       fl |= ml & (fl << d2);
       fr |= mr & (fr >> d2);
@@ -142,34 +132,28 @@ namespace islay {
     [[nodiscard]] Bitboard get_moves_scalar(Bitboard p, Bitboard o) noexcept {
       const Bitboard mask    = o & kInner;
       const Bitboard empties = ~(p | o);
-      return (some_moves_scalar(p, mask, 1) // horizontal
-              | some_moves_scalar(p, o, 8) // vertical
-              | some_moves_scalar(p, mask, 7) // diagonal
-              | some_moves_scalar(p, mask, 9)) // anti-diagonal
-             & empties;
+      return (some_moves_scalar(p, mask, 1) | some_moves_scalar(p, o, 8) | some_moves_scalar(p, mask, 7) |
+              some_moves_scalar(p, mask, 9)) &
+             empties;
     }
 
-    // Okuhara carry outflank.
     [[nodiscard]] Bitboard flip_scalar(Square sq, Bitboard p, Bitboard o) noexcept {
       Bitboard flipped = 0;
-      // Increasing-index rays use carry propagation.
       for (int d = 0; d < 4; ++d) {
         const Bitboard mask     = MASKS.m[sq][d];
         Bitboard       outflank = (o | ~mask) + 1;
-        outflank &= p & mask; // bounding player disc on the ray (one bit, or 0)
-        const Bitboard nz = -static_cast<Bitboard>(outflank != 0); // guards overflow
+        outflank &= p & mask;
+        const Bitboard nz = -static_cast<Bitboard>(outflank != 0);
         flipped |= (outflank - 1) & mask & nz;
       }
-      // Decreasing-index rays use the top non-opponent bit.
       for (int d = 4; d < 8; ++d) {
 #if defined(ISLAY_MOVEGEN_HYBRID)
-        // Restore the geometric ray for the scalar cross-check.
         const Bitboard mask = reverse_bits_constexpr(MASKS.m[sq][d]);
 #else
         const Bitboard mask = MASKS.m[sq][d];
 #endif
         const Bitboard non_o    = mask & ~o;
-        const Bitboard boundary = non_o ? square_bb(msb(non_o)) : 0; // MS1B
+        const Bitboard boundary = non_o ? square_bb(msb(non_o)) : 0;
         flipped |= (boundary & p) ? (mask & ~((boundary << 1) - 1)) : 0;
       }
       return flipped;
@@ -182,7 +166,6 @@ namespace islay {
       return vreinterpretq_u64_u8(vrev64q_u8(vrbitq_u8(bytes)));
     }
 
-    // Reverse the MS1B half so two NEON lanes can use carry propagation.
     [[nodiscard]] Bitboard flip_hybrid(Square sq, Bitboard p, Bitboard o) noexcept {
       const uint64x2_t one = vdupq_n_u64(1);
       const uint64x2_t pp  = vdupq_n_u64(p);
@@ -211,7 +194,7 @@ namespace islay {
       return vgetq_lane_u64(fv, 0) | vgetq_lane_u64(fv, 1);
     }
 
-#endif // ISLAY_MOVEGEN_HYBRID
+#endif
 
 #if defined(ISLAY_MOVEGEN_NEON) || defined(ISLAY_MOVEGEN_HYBRID)
 
@@ -227,9 +210,8 @@ namespace islay {
       return vshlq_u64(ff, dd);
     }
 
-#endif // ISLAY_MOVEGEN_NEON || ISLAY_MOVEGEN_HYBRID
+#endif
 
-// Hybrid arm64 path: two integer directions and two NEON directions.
 #if defined(ISLAY_MOVEGEN_HYBRID)
 
     [[nodiscard]] Bitboard get_moves_hybrid(Bitboard p, Bitboard o) noexcept {
@@ -243,7 +225,7 @@ namespace islay {
       return (s | vgetq_lane_u64(v, 0) | vgetq_lane_u64(v, 1)) & empties;
     }
 
-#endif // ISLAY_MOVEGEN_HYBRID
+#endif
 
 #if defined(ISLAY_MOVEGEN_NEON)
 
@@ -269,10 +251,9 @@ namespace islay {
       const uint64x2_t pp       = vdupq_n_u64(p);
       const uint64x2_t oo       = vdupq_n_u64(o);
 
-      // MS1B half: parallel-prefix eraser fill.
-      uint64x2_t mask0   = vld1q_u64(&MASKS.m[pos][4]); // {W, S}
-      uint64x2_t mask1   = vld1q_u64(&MASKS.m[pos][6]); // {SW, SE}
-      uint64x2_t eraser0 = vbicq_u64(mask0, oo); // mask & ~o : non-opponent squares
+      uint64x2_t mask0   = vld1q_u64(&MASKS.m[pos][4]);
+      uint64x2_t mask1   = vld1q_u64(&MASKS.m[pos][6]);
+      uint64x2_t eraser0 = vbicq_u64(mask0, oo);
       uint64x2_t eraser1 = vbicq_u64(mask1, oo);
       uint64x2_t oflank0 = vshlq_u64(vandq_u64(pp, mask0), lshift18);
       uint64x2_t oflank1 = vshlq_u64(vandq_u64(pp, mask1), lshift79);
@@ -289,14 +270,13 @@ namespace islay {
       uint64x2_t flip    = vbicq_u64(mask0, vsubq_u64(oflank0, one));
       flip               = vorrq_u64(flip, vbicq_u64(mask1, vsubq_u64(oflank1, one)));
 
-      // LS1B half: carry-propagation outflank.
-      mask0   = vld1q_u64(&MASKS.m[pos][0]); // {E, N}
-      mask1   = vld1q_u64(&MASKS.m[pos][2]); // {NE, NW}
-      oflank0 = vaddq_u64(vornq_u64(oo, mask0), one); // (o | ~mask) + 1
+      mask0   = vld1q_u64(&MASKS.m[pos][0]);
+      mask1   = vld1q_u64(&MASKS.m[pos][2]);
+      oflank0 = vaddq_u64(vornq_u64(oo, mask0), one);
       oflank1 = vaddq_u64(vornq_u64(oo, mask1), one);
       oflank0 = vandq_u64(vandq_u64(pp, mask0), oflank0);
       oflank1 = vandq_u64(vandq_u64(pp, mask1), oflank1);
-      oflank0 = vqsubq_u64(oflank0, one); // saturating: 0 when no outflank
+      oflank0 = vqsubq_u64(oflank0, one);
       oflank1 = vqsubq_u64(oflank1, one);
       flip    = vbslq_u64(mask1, oflank1, vbslq_u64(mask0, oflank0, flip));
 
@@ -304,7 +284,7 @@ namespace islay {
       return vgetq_lane_u64(r, 0);
     }
 
-#endif // ISLAY_MOVEGEN_NEON
+#endif
 
 #if defined(ISLAY_MOVEGEN_AVX2)
 
@@ -340,7 +320,6 @@ namespace islay {
       const __m256i shift1 = _mm256_set_epi64x(7, 9, 8, 1);
       const __m256i shift2 = _mm256_set_epi64x(14, 18, 16, 2);
 
-      // MS1B half.
       __m256i mask     = _mm256_load_si256(reinterpret_cast<const __m256i *>(&MASKS.m[pos][4]));
       __m256i eraser   = _mm256_andnot_si256(oo, mask);
       __m256i outflank = _mm256_sllv_epi64(_mm256_and_si256(pp, mask), shift1);
@@ -351,7 +330,6 @@ namespace islay {
       outflank         = _mm256_andnot_si256(_mm256_srlv_epi64(eraser, shift2), outflank);
       __m256i flip     = _mm256_and_si256(mask, _mm256_sub_epi64(_mm256_setzero_si256(), outflank));
 
-      // LS1B half.
       mask     = _mm256_load_si256(reinterpret_cast<const __m256i *>(&MASKS.m[pos][0]));
       outflank = _mm256_andnot_si256(oo, mask);
       outflank = _mm256_and_si256(outflank, _mm256_sub_epi64(_mm256_setzero_si256(), outflank));
@@ -364,9 +342,8 @@ namespace islay {
       return static_cast<Bitboard>(_mm_cvtsi128_si64(r));
     }
 
-#endif // ISLAY_MOVEGEN_AVX2
+#endif
 
-// Batched SIMD uses one independent board per lane.
 #if defined(ISLAY_BATCH_PERFT) && defined(__AVX512F__)
 
     template<int dir>
@@ -460,7 +437,7 @@ namespace islay {
   }
 
   ISLAY_HOT Bitboard flip(Square sq, Bitboard p, Bitboard o) noexcept {
-    ISLAY_ASSUME(static_cast<unsigned>(sq) < 64u); // sq always comes from pop_lsb
+    ISLAY_ASSUME(static_cast<unsigned>(sq) < 64u);
 #if defined(ISLAY_MOVEGEN_AVX2)
     return flip_avx2(sq, p, o);
 #elif defined(ISLAY_MOVEGEN_NEON)
@@ -499,9 +476,9 @@ namespace islay {
     int           filled = 0;
 
     for (int it = 0; it < 5000; ++it) {
-      const Bitboard p = rnd() & rnd(); // ~25% density, board-like
+      const Bitboard p = rnd() & rnd();
       Bitboard       o = rnd() & rnd();
-      o &= ~p; // players are disjoint
+      o &= ~p;
       const Bitboard ref_moves = get_moves_reference(p, o);
       if (get_moves(p, o) != ref_moves)
         return false;

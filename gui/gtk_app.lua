@@ -151,6 +151,13 @@ local function fmt_int(n)
   return s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
 end
 
+local function fmt_margin(m)
+  if m == nil then return nil end
+  m = math.floor(tonumber(m) or 0)
+  if m == 0 then return "=0" end
+  return (m > 0) and ("+" .. tostring(m)) or tostring(m)
+end
+
 function app.is_ai_turn()
   if app.board.game_over or app.board.setup_mode then return false end
   local t = app.board.turn
@@ -604,7 +611,7 @@ function app.open_engine_settings()
   local preset_combo = Gtk.ComboBoxText()
   local presets = {
     { label = "Custom / Current", path = nil },
-    { label = "wdl-gen7.onnx", path = "./wdl-gen7.onnx" },
+    { label = "wdl-gen9.onnx", path = "./wdl-gen9.onnx" },
     { label = "Uniform (No Network)", path = "" },
   }
   for _, p in ipairs(presets) do preset_combo:append_text(p.label) end
@@ -634,13 +641,13 @@ function app.open_engine_settings()
   -- Row 1: MctsHash
   add_lbl(1, "MCTS Hash (MiB):")
   local sp_mhash = Gtk.SpinButton.new_with_range(1, 4096, 16)
-  sp_mhash:set_value(app.engine_opts.mcts_hash or 512)
+  sp_mhash:set_value(app.engine_opts.mcts_hash or 2048)
   grid:attach(sp_mhash, 1, 1, 1, 1)
 
   -- Row 2: MctsBatch
   add_lbl(2, "MCTS Batch Size:")
-  local sp_batch = Gtk.SpinButton.new_with_range(1, 16, 1)
-  sp_batch:set_value(app.engine_opts.mcts_batch or 12)
+  local sp_batch = Gtk.SpinButton.new_with_range(1, 32, 1)
+  sp_batch:set_value(app.engine_opts.mcts_batch or 32)
   grid:attach(sp_batch, 1, 2, 1, 1)
 
   -- Row 3: MctsQAwareStop
@@ -1153,10 +1160,10 @@ local function on_draw_board(widget, cr)
       cr:set_line_width(cand.rank == 1 and 2.2 or 1.2)
       cr:stroke()
 
-      -- Winrate % (top) & Visits (bottom)
+      -- Exact disc margin (when solved) or Winrate % (top) & Visits (bottom)
       cr:select_font_face("Sans", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
       cr:set_font_size(math.max(9, cs * 0.21))
-      local wr_txt = string.format("%.0f%%", cand.wr)
+      local wr_txt = (cand.data.exact ~= nil) and fmt_margin(cand.data.exact) or string.format("%.0f%%", cand.wr)
       local we = cr:text_extents(wr_txt)
       cr:set_source_rgb(1, 1, 1)
       cr:move_to(cx - we.width / 2 - we.x_bearing, cy - cs * 0.04)
@@ -1557,8 +1564,13 @@ function app.refresh_ui()
   app.lbl_nodes:set_text(fmt_int(st.nodes))
   app.lbl_nps:set_text(fmt_int(st.nps) .. " NPS")
   app.lbl_time:set_text(tostring(st.time or 0) .. " ms")
+  local black_em = (st.exact_margin ~= nil)
+    and ((app.searched_turn == board.BLACK) and st.exact_margin or -st.exact_margin)
+    or nil
   app.lbl_winrate:set_text(string.format("B %.1f%% / W %.1f%%", wr, 100 - wr))
-  app.lbl_qval:set_text(string.format("%+.3f", black_q))
+  app.lbl_qval:set_text(black_em ~= nil
+    and string.format("%+.3f (%s)", black_q, fmt_margin(black_em))
+    or string.format("%+.3f", black_q))
   local eval_str = tostring(st.evaluator or "uniform")
   if eval_str:find("onnx") then
     local arch = eval_str:match("onnx%-%S+%s+(%S+)") or "onnx"
@@ -1606,7 +1618,8 @@ function app.refresh_ui()
         c.move:upper(),
         string.format("%s (%.1f%%)", fmt_int(c.visits), c.pct or 0),
         string.format("%.1f%%", q_to_winrate(c.value)),
-        string.format("%+.3f", c.value or 0),
+        (c.exact ~= nil) and string.format("%+.3f (%s)", c.value or 0, fmt_margin(c.exact))
+                         or string.format("%+.3f", c.value or 0),
         string.format("%.1f%%", c.prior or 0)
       })
     end
@@ -2233,7 +2246,7 @@ function app.build_ui()
   cand_view:append_column(make_col("Move", 1, 50))
   cand_view:append_column(make_col("Visits (%)", 2, 110))
   cand_view:append_column(make_col("Win%", 3, 60))
-  cand_view:append_column(make_col("Q", 4, 65))
+  cand_view:append_column(make_col("Q", 4, 88))
   cand_view:append_column(make_col("Prior", 5, 60))
   local cand_scroll = Gtk.ScrolledWindow { hscrollbar_policy = Gtk.PolicyType.NEVER }
   cand_scroll:add(cand_view)
@@ -2407,11 +2420,17 @@ app.engine.on_bestmove = function(bm, stats)
     return
   end
 
+  local exact_suffix = ""
+  if stats.exact_margin ~= nil then
+    local bem = (app.searched_turn == board.BLACK) and stats.exact_margin or -stats.exact_margin
+    exact_suffix = ", Exact " .. fmt_margin(bem)
+  end
+
   if app.stop_only then
     app.stop_only = false
     app.hint_move = bm
-    app.set_status(string.format("Stopped: %s (Black Winrate %.1f%%, %s nodes)",
-      bm:upper(), q_to_winrate(app.black_q), fmt_int(stats.nodes)))
+    app.set_status(string.format("Stopped: %s (Black Winrate %.1f%%%s, %s nodes)",
+      bm:upper(), q_to_winrate(app.black_q), exact_suffix, fmt_int(stats.nodes)))
     app.refresh_ui()
     return
   end
@@ -2427,7 +2446,7 @@ app.engine.on_bestmove = function(bm, stats)
     app.hint_requested = false
     app.hint_move = bm
     local wr = q_to_winrate(app.black_q)
-    app.set_status(string.format("Hint: %s (Black Winrate %.1f%%, %s nodes)", bm:upper(), wr, fmt_int(stats.nodes)))
+    app.set_status(string.format("Hint: %s (Black Winrate %.1f%%%s, %s nodes)", bm:upper(), wr, exact_suffix, fmt_int(stats.nodes)))
     app.refresh_ui()
     return
   end
@@ -2441,8 +2460,8 @@ app.engine.on_bestmove = function(bm, stats)
       local ok, err = app.board:apply_move(x, y, app.black_q)
       if ok then
         app.hint_move = nil
-        app.set_status(string.format("Islay played %s (Black Winrate %.1f%%)",
-          bm:upper(), q_to_winrate(app.black_q)))
+        app.set_status(string.format("Islay played %s (Black Winrate %.1f%%%s)",
+          bm:upper(), q_to_winrate(app.black_q), exact_suffix))
       else
         app.set_status("Engine move error: " .. tostring(err))
       end

@@ -1,4 +1,3 @@
-// Rank-major squares: a1=0, b1=1, ..., h8=63.
 #ifndef ISLAY_BITBOARD_HPP
 #define ISLAY_BITBOARD_HPP
 
@@ -11,7 +10,6 @@ namespace islay {
 
   using Bitboard = std::uint64_t;
 
-  // int keeps square and sentinel arithmetic cheap.
   using Square = int;
 
   inline constexpr Square PASS   = 64;
@@ -23,7 +21,6 @@ namespace islay {
 
   [[nodiscard]] ISLAY_FORCEINLINE int popcount(Bitboard b) noexcept { return std::popcount(b); }
 
-  // lsb/msb require a nonzero mask.
   [[nodiscard]] ISLAY_FORCEINLINE Square lsb(Bitboard b) noexcept { return std::countr_zero(b); }
 
   [[nodiscard]] ISLAY_FORCEINLINE Square msb(Bitboard b) noexcept { return 63 - std::countl_zero(b); }
@@ -36,8 +33,6 @@ namespace islay {
     return i;
   }
 
-  // D4-closed masks; eval selftests catch file wrapping.
-
   inline constexpr Bitboard kFileA = 0x0101010101010101ULL;
   inline constexpr Bitboard kFileH = 0x8080808080808080ULL;
   inline constexpr Bitboard kRank1 = 0x00000000000000FFULL;
@@ -48,14 +43,12 @@ namespace islay {
   inline constexpr Bitboard kXSquares = 0x0042000000004200ULL;
   inline constexpr Bitboard kCSquares = 0x4281000000008142ULL;
 
-  // TL, TR, BL, BR.
   inline constexpr Bitboard kQuadrant[4] = {0x000000000F0F0F0FULL, 0x00000000F0F0F0F0ULL, 0x0F0F0F0F00000000ULL,
                                             0xF0F0F0F000000000ULL};
   [[nodiscard]] ISLAY_FORCEINLINE unsigned quadrant_of(Square sq) noexcept {
     return (static_cast<unsigned>(sq) >> 5 << 1) | ((static_cast<unsigned>(sq) >> 2) & 1u);
   }
 
-  // Odd orthogonally connected empty regions.
   [[nodiscard]] ISLAY_FORCEINLINE Bitboard odd_empty_regions(Bitboard empties) noexcept {
     Bitboard remaining = empties;
     Bitboard odd       = 0;
@@ -77,25 +70,24 @@ namespace islay {
   [[nodiscard]] ISLAY_FORCEINLINE Bitboard x_square_of_corner(Square sq) noexcept {
     switch (sq) {
       case 0:
-        return square_bb(9); // a1 -> b2
+        return square_bb(9);
       case 7:
-        return square_bb(14); // h1 -> g2
+        return square_bb(14);
       case 56:
-        return square_bb(49); // a8 -> b7
+        return square_bb(49);
       case 63:
-        return square_bb(54); // h8 -> g7
+        return square_bb(54);
       default:
         return 0;
     }
   }
 
   [[nodiscard]] ISLAY_FORCEINLINE Bitboard dilate8(Bitboard b) noexcept {
-    const Bitboard h = ((b << 1) & ~kFileA) | ((b >> 1) & ~kFileH); // no file wrap
+    const Bitboard h = ((b << 1) & ~kFileA) | ((b >> 1) & ~kFileH);
     const Bitboard t = b | h;
     return h | (t << 8) | (t >> 8);
   }
 
-  // D4 generators.
   [[nodiscard]] ISLAY_FORCEINLINE Bitboard byteswap(Bitboard b) noexcept {
 #if defined(_MSC_VER)
     return _byteswap_uint64(b);
@@ -131,4 +123,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_BITBOARD_HPP
+#endif

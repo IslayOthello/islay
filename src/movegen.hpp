@@ -1,4 +1,3 @@
-// Ported from Edax-reversi (Richard Delorme, Toshihiko Okuhara; GPLv3).
 #ifndef ISLAY_MOVEGEN_HPP
 #define ISLAY_MOVEGEN_HPP
 
@@ -15,12 +14,9 @@ namespace islay {
     return popcount(get_moves(player, opponent));
   }
 
-  // Excludes the placed disc.
   [[nodiscard]] Bitboard flip(Square sq, Bitboard player, Bitboard opponent) noexcept;
 
   [[nodiscard]] const char *movegen_backend() noexcept;
-
-  // Optional x86 SIMD across perft siblings; ARM batching regressed.
 
   [[nodiscard]] constexpr int movegen_batch_width() noexcept {
 #if defined(ISLAY_BATCH_PERFT) && defined(__AVX512F__)
@@ -32,7 +28,6 @@ namespace islay {
 #endif
   }
 
-  // Arrays must not overlap.
   void get_moves_x(const Bitboard *__restrict p, const Bitboard *__restrict o, Bitboard *__restrict moves,
                    int n) noexcept;
 
@@ -40,4 +35,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_MOVEGEN_HPP
+#endif

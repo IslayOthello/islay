@@ -16,55 +16,50 @@ namespace islay {
 
   inline constexpr int kNumResBlocks     = 8;
   inline constexpr int kChannels         = 64;
-  inline constexpr int kBoardSpatial     = 64; // 8x8
-  inline constexpr int kKernelSpatial    = 9; // 3x3
+  inline constexpr int kBoardSpatial     = 64;
+  inline constexpr int kKernelSpatial    = 9;
   inline constexpr int kNumParams        = 606025;
-  inline constexpr int kNumBnStatsFloats = 2182; // running mean and var
+  inline constexpr int kNumBnStatsFloats = 2182;
 
-  // Weight layout for the versioned b8c64-v2 WDL+margin contract.
   struct ModelWeights {
-    // Stem: Conv 64x2x3x3 + BN
-    std::vector<float> conv_stem_w; // 64 * 2 * 9 = 1152
-    std::vector<float> bn_stem_gamma; // 64
-    std::vector<float> bn_stem_beta; // 64
-    std::vector<float> bn_stem_mean; // 64
-    std::vector<float> bn_stem_var; // 64
+    std::vector<float> conv_stem_w;
+    std::vector<float> bn_stem_gamma;
+    std::vector<float> bn_stem_beta;
+    std::vector<float> bn_stem_mean;
+    std::vector<float> bn_stem_var;
 
-    // 8 Residual Blocks
     struct ResBlockWeights {
-      std::vector<float> conv1_w; // 64 * 64 * 9 = 36864
-      std::vector<float> bn1_gamma; // 64
-      std::vector<float> bn1_beta; // 64
-      std::vector<float> bn1_mean; // 64
-      std::vector<float> bn1_var; // 64
+      std::vector<float> conv1_w;
+      std::vector<float> bn1_gamma;
+      std::vector<float> bn1_beta;
+      std::vector<float> bn1_mean;
+      std::vector<float> bn1_var;
 
-      std::vector<float> conv2_w; // 64 * 64 * 9 = 36864
-      std::vector<float> bn2_gamma; // 64
-      std::vector<float> bn2_beta; // 64
-      std::vector<float> bn2_mean; // 64
-      std::vector<float> bn2_var; // 64
+      std::vector<float> conv2_w;
+      std::vector<float> bn2_gamma;
+      std::vector<float> bn2_beta;
+      std::vector<float> bn2_mean;
+      std::vector<float> bn2_var;
     };
     std::array<ResBlockWeights, kNumResBlocks> blocks;
 
-    // Policy Head: Conv 2x64x1x1 + BN + Linear 128->65
-    std::vector<float> conv_pol_w; // 2 * 64 * 1 = 128
-    std::vector<float> bn_pol_gamma; // 2
-    std::vector<float> bn_pol_beta; // 2
-    std::vector<float> bn_pol_mean; // 2
-    std::vector<float> bn_pol_var; // 2
-    std::vector<float> fc_pol_w; // 65 * 128 = 8320
-    std::vector<float> fc_pol_b; // 65
+    std::vector<float> conv_pol_w;
+    std::vector<float> bn_pol_gamma;
+    std::vector<float> bn_pol_beta;
+    std::vector<float> bn_pol_mean;
+    std::vector<float> bn_pol_var;
+    std::vector<float> fc_pol_w;
+    std::vector<float> fc_pol_b;
 
-    // Value Head: Conv 1x64x1x1 + BN + Linear 64->64 + two Linear 64->1 outputs
-    std::vector<float> conv_val_w; // 1 * 64 * 1 = 64
-    std::vector<float> bn_val_gamma; // 1
-    std::vector<float> bn_val_beta; // 1
-    std::vector<float> bn_val_mean; // 1
-    std::vector<float> bn_val_var; // 1
-    std::vector<float> fc_val1_w; // 64 * 64 = 4096
-    std::vector<float> fc_val1_b; // 64
-    std::vector<float> fc_val2_w; // 2 * 64 (WDL, margin)
-    std::vector<float> fc_val2_b; // 2 (WDL, margin)
+    std::vector<float> conv_val_w;
+    std::vector<float> bn_val_gamma;
+    std::vector<float> bn_val_beta;
+    std::vector<float> bn_val_mean;
+    std::vector<float> bn_val_var;
+    std::vector<float> fc_val1_w;
+    std::vector<float> fc_val1_b;
+    std::vector<float> fc_val2_w;
+    std::vector<float> fc_val2_b;
 
     ModelWeights();
     void                      init_random(std::uint64_t seed = 20260909);
@@ -72,43 +67,37 @@ namespace islay {
     void                      apply_ema(const ModelWeights &current, float decay) noexcept;
   };
 
-  // Pre-fused weights for zero-overhead inference: Conv + BN folded into Conv + Bias
   struct FusedWeights {
-    // Stem
-    std::vector<float> stem_w; // 64 * 2 * 9
-    std::vector<float> stem_w_packed; // [64/4, 2, 9, 4] for packed inference
-    std::vector<float> stem_b; // 64
+    std::vector<float> stem_w;
+    std::vector<float> stem_w_packed;
+    std::vector<float> stem_b;
 
-    // 8 ResBlocks
     struct FusedBlock {
-      std::vector<float> conv1_w; // 64 * 64 * 9
-      std::vector<float> conv1_w_packed; // [64/4, 64, 9, 4]
-      std::vector<float> conv1_b; // 64
-      std::vector<float> conv2_w; // 64 * 64 * 9
-      std::vector<float> conv2_w_packed; // [64/4, 64, 9, 4]
-      std::vector<float> conv2_b; // 64
+      std::vector<float> conv1_w;
+      std::vector<float> conv1_w_packed;
+      std::vector<float> conv1_b;
+      std::vector<float> conv2_w;
+      std::vector<float> conv2_w_packed;
+      std::vector<float> conv2_b;
     };
     std::array<FusedBlock, kNumResBlocks> blocks;
 
-    // Policy Head
-    std::vector<float> pol_conv_w; // 2 * 64 * 1
-    std::vector<float> pol_conv_b; // 2
-    std::vector<float> pol_fc_w; // 65 * 128
-    std::vector<float> pol_fc_b; // 65
+    std::vector<float> pol_conv_w;
+    std::vector<float> pol_conv_b;
+    std::vector<float> pol_fc_w;
+    std::vector<float> pol_fc_b;
 
-    // Value Head
-    std::vector<float> val_conv_w; // 1 * 64 * 1
-    std::vector<float> val_conv_b; // 1
-    std::vector<float> val_fc1_w; // 64 * 64
-    std::vector<float> val_fc1_b; // 64
-    std::vector<float> val_fc2_w; // 2 * 64
-    std::vector<float> val_fc2_b; // 2
+    std::vector<float> val_conv_w;
+    std::vector<float> val_conv_b;
+    std::vector<float> val_fc1_w;
+    std::vector<float> val_fc1_b;
+    std::vector<float> val_fc2_w;
+    std::vector<float> val_fc2_b;
 
     FusedWeights();
     void fuse_from(const ModelWeights &src);
   };
 
-  // Training sample input
   struct TrainingSample {
     Board                          board;
     Bitboard                       legal_moves{0};
@@ -118,7 +107,6 @@ namespace islay {
     float                          target_margin{0.0f};
   };
 
-  // Optimizer hyperparameters
   struct OptimizerConfig {
     float learning_rate = 0.01f;
     float momentum      = 0.9f;
@@ -132,11 +120,9 @@ namespace islay {
     explicit NativeNeuralNet(const std::string &checkpoint_path);
     ~NativeNeuralNet();
 
-    // High-performance inference (uses fused weights + SIMD kernels)
     void evaluate_board(const Board &board, Evaluation &output, bool mask_legal = true) const;
     void evaluate_batch(std::span<const Board> boards, std::span<Evaluation> outputs, bool mask_legal = true) const;
 
-    // Training pass: Forward, Loss with Legal Masking, Backward, and Optimizer Step
     struct TrainMetrics {
       float total_loss{0.0f};
       float policy_loss{0.0f};
@@ -145,7 +131,6 @@ namespace islay {
     };
     TrainMetrics train_batch(std::span<const TrainingSample> batch, const OptimizerConfig &opt_cfg);
 
-    // Serialization
     void save(const std::string &path, std::uint64_t training_steps = 0, bool use_ema = false) const;
     void load(const std::string &path);
     void update_fused_weights();
@@ -170,7 +155,6 @@ namespace islay {
     std::uint64_t         training_steps_{0};
   };
 
-  // Evaluator adapter implementing the Evaluator interface
   class NativeNeuralEvaluator final : public Evaluator {
   public:
     explicit NativeNeuralEvaluator(std::shared_ptr<NativeNeuralNet> net, bool mask_legal = true);
@@ -186,4 +170,4 @@ namespace islay {
 
 } // namespace islay
 
-#endif // ISLAY_NN_HPP
+#endif

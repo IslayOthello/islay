@@ -13,16 +13,18 @@ namespace islay {
   inline constexpr std::size_t kReplayRecordBytes = 560;
 
   struct SelfplayConfig {
-    std::uint64_t seed              = 20260909;
-    std::uint32_t simulations       = 128;
-    std::uint32_t batch_size        = 1;
-    std::size_t   tree_bytes        = 8 * 1024 * 1024;
-    double        epsilon           = 0.25;
-    double        alpha             = 0.3;
-    std::uint16_t temperature_plies = 16; // tau=1 before this ply, then tau=0
-    std::uint16_t opening_plies     = 8; // plies with enhanced exploration & soft action sampling
-    std::uint32_t fast_simulations  = 0; // 0 disables playout cap randomization; >0 uses fast cap
-    double        full_search_prob  = 1.0;
+    std::uint64_t seed               = 20260909;
+    std::uint32_t simulations        = 128;
+    std::uint32_t batch_size         = 1;
+    std::size_t   tree_bytes         = 8 * 1024 * 1024;
+    double        epsilon            = 0.25;
+    double        alpha              = 0.3;
+    std::uint16_t temperature_plies  = 16;
+    std::uint16_t opening_plies      = 8;
+    std::uint32_t fast_simulations   = 0;
+    double        full_search_prob   = 1.0;
+    std::uint8_t  adjudicate_empties = 0;
+    bool          prune_policy       = true;
   };
 
   struct ReplayRecord {
@@ -33,25 +35,33 @@ namespace islay {
     std::array<float, kPolicySize>         priors{};
     std::uint16_t                          ply{};
     std::uint8_t                           action{}, stm{}, temperature{}, pass{};
-    std::int8_t                            outcome{}; // WLD or quantized tanh margin, selected by value_format
-    std::uint8_t                           value_format{}; // 0=WLD, 1=tanh(disc margin / 15) scaled by 127
+    std::int8_t                            outcome{};
+    std::uint8_t                           value_format{};
+  };
+
+  struct CompactEvalEntry {
+    Board                                 board;
+    std::array<std::int16_t, kPolicySize> logits{};
+    bool                                  valid       = false;
+    float                                 logit_scale = 0.0f;
+    float                                 value       = 0.0f;
+    float                                 margin      = 0.0f;
   };
 
   class CachedEvaluator final : public Evaluator {
   public:
     CachedEvaluator(Evaluator &backend, std::size_t bytes);
     void                      evaluate(std::span<const Board>, std::span<Evaluation>, std::stop_token) override;
+    bool                      probe_cached(const Board &, Evaluation &) override;
     std::uint64_t             hits{}, misses{};
     [[nodiscard]] std::size_t bytes() const noexcept;
 
   private:
-    struct Entry {
-      Board      board;
-      Evaluation output;
-      bool       valid = false;
-    };
-    Evaluator         &backend_;
-    std::vector<Entry> entries_;
+    Evaluator                    &backend_;
+    std::vector<CompactEvalEntry> entries_;
+    std::size_t                   pairs_{};
+    bool                          lookup_canon(const Board &canon, int sym, Evaluation &out) const noexcept;
+    void                          store_canon(const Board &canon, const Evaluation &out) noexcept;
   };
 
   class SharedEvalCache {
@@ -59,17 +69,14 @@ namespace islay {
     explicit SharedEvalCache(std::size_t bytes);
     [[nodiscard]] std::size_t  bytes() const noexcept;
     bool                       lookup(const Board &canon, Evaluation &out) const;
+    bool                       lookup_rotated(const Board &canon, int sym, Evaluation &out) const;
     void                       insert(const Board &canon, const Evaluation &out);
     std::atomic<std::uint64_t> hits{0}, misses{0};
 
   private:
-    static constexpr std::size_t kShards = 64;
-    struct Entry {
-      Board      board;
-      Evaluation output;
-      bool       valid = false;
-    };
-    std::vector<Entry>                      entries_;
+    static constexpr std::size_t            kShards = 64;
+    std::vector<CompactEvalEntry>           entries_;
+    std::size_t                             pairs_{};
     mutable std::array<std::mutex, kShards> mutexes_;
   };
 
@@ -77,6 +84,7 @@ namespace islay {
   public:
     SharedCachedEvaluator(Evaluator &backend, SharedEvalCache &cache) : backend_(backend), cache_(cache) {}
     void evaluate(std::span<const Board>, std::span<Evaluation>, std::stop_token) override;
+    bool probe_cached(const Board &, Evaluation &) override;
 
   private:
     Evaluator       &backend_;
@@ -92,16 +100,17 @@ namespace islay {
 
   [[nodiscard]] std::uint64_t             selfplay_seed(std::uint64_t master, std::uint64_t game_id) noexcept;
   [[nodiscard]] std::vector<ReplayRecord> selfplay_game(std::uint64_t id, Evaluator &, const SelfplayConfig &);
-  // Returns true if records form a complete verified game, false if a valid incomplete prefix; throws on corruption.
-  [[nodiscard]] bool             validate_replay_game_prefix(std::span<const ReplayRecord>);
-  void                           validate_replay_game(std::span<const ReplayRecord>, const SelfplayConfig &);
-  [[nodiscard]] ReplayResumeInfo inspect_replay_file(const std::string &path);
-  [[nodiscard]] float            replay_wdl_target(const ReplayRecord &) noexcept;
-  [[nodiscard]] float            replay_margin_target(const ReplayRecord &) noexcept;
-  [[nodiscard]] inline float     replay_value_target(const ReplayRecord &r) noexcept { return replay_wdl_target(r); }
-  void                           write_replay_record(std::ostream &, const ReplayRecord &);
-  // Clean EOF returns false; partial/truncated records throw.
-  bool               read_replay_record(std::istream &, ReplayRecord &);
-  [[nodiscard]] bool selfplay_selftest();
+  [[nodiscard]] std::vector<ReplayRecord> selfplay_game(std::uint64_t id, Evaluator &, const SelfplayConfig &,
+                                                        Board initial_board, std::uint8_t initial_stm,
+                                                        std::uint16_t initial_ply);
+  [[nodiscard]] bool                      validate_replay_game_prefix(std::span<const ReplayRecord>);
+  void                                    validate_replay_game(std::span<const ReplayRecord>, const SelfplayConfig &);
+  [[nodiscard]] ReplayResumeInfo          inspect_replay_file(const std::string &path);
+  [[nodiscard]] float                     replay_wdl_target(const ReplayRecord &) noexcept;
+  [[nodiscard]] float                     replay_margin_target(const ReplayRecord &) noexcept;
+  [[nodiscard]] inline float replay_value_target(const ReplayRecord &r) noexcept { return replay_wdl_target(r); }
+  void                       write_replay_record(std::ostream &, const ReplayRecord &);
+  bool                       read_replay_record(std::istream &, ReplayRecord &);
+  [[nodiscard]] bool         selfplay_selftest();
 } // namespace islay
 #endif

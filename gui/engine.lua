@@ -53,7 +53,7 @@ end
 
 local function find_eval_file()
   local candidates = {
-    "./wdl-gen7.onnx", "../wdl-gen7.onnx",
+    "./wdl-gen9.onnx", "../wdl-gen9.onnx",
   }
   for _, path in ipairs(candidates) do
     local f = io.open(path, "rb")
@@ -88,7 +88,8 @@ function engine.new(binary_path)
     bestmove = nil,
     evaluator = "uniform",
     exact_wdl = nil,
-    candidates = {} -- list of { move, visits, pct, value, prior }
+    exact_margin = nil,
+    candidates = {} -- list of { move, visits, pct, value, prior, exact }
   }
 
   self.perft_results = {
@@ -228,6 +229,7 @@ function engine:search_nodes(nodes)
   self.stats.bestmove = nil
   self.stats.reason = ""
   self.stats.exact_wdl = nil
+  self.stats.exact_margin = nil
   self.stats.value = nil
   self.stats.candidates = {}
   self.pending_searches = (self.pending_searches or 0) + 1
@@ -240,6 +242,7 @@ function engine:search_movetime(ms)
   self.stats.bestmove = nil
   self.stats.reason = ""
   self.stats.exact_wdl = nil
+  self.stats.exact_margin = nil
   self.stats.value = nil
   self.stats.candidates = {}
   self.pending_searches = (self.pending_searches or 0) + 1
@@ -252,6 +255,7 @@ function engine:search_infinite()
   self.stats.bestmove = nil
   self.stats.reason = ""
   self.stats.exact_wdl = nil
+  self.stats.exact_margin = nil
   self.stats.value = nil
   self.stats.candidates = {}
   self.pending_searches = (self.pending_searches or 0) + 1
@@ -375,19 +379,23 @@ function engine:handle_line(line)
     if (self.pending_searches or 0) > 1 then return end
     local val = line:match("Q%s+([%+%-%d%.]+)")
     if val then self.stats.value = tonumber(val) or 0 end
+    local em = line:match("exact%s+([%+%-]?%d+)")
+    if em then self.stats.exact_margin = tonumber(em) end
     if self.on_info then self.on_info(self.stats) end
 
   elseif line:find("^info string search policy:") then
     if (self.pending_searches or 0) > 1 then return end
-    -- Parse: info string search policy: d3=45.2%/N452/Q+0.123 ...
+    -- Parse: info string search policy: d3=45.2%/N452/Q+0.123[/E+4] ...
     local cands = {}
-    for mv, pct, vis, q in line:gmatch("([a-h][1-8])=([%d%.]+)%%/N(%d+)/Q([%+%-%d%.]+)") do
+    for mv, pct, vis, q, extra in line:gmatch("([a-h][1-8])=([%d%.]+)%%/N(%d+)/Q([%+%-%d%.]+)(%S*)") do
+      local ex = extra and extra:match("^/E([%+%-]?%d+)") or nil
       table.insert(cands, {
         move = mv,
         pct = tonumber(pct) or 0,
         visits = tonumber(vis) or 0,
         value = tonumber(q) or 0,
-        prior = 0
+        prior = 0,
+        exact = ex and tonumber(ex) or nil
       })
     end
     if #cands > 0 then
@@ -401,15 +409,17 @@ function engine:handle_line(line)
 
   elseif line:find("^info string%s+#%d+") then
     if (self.pending_searches or 0) > 1 then return end
-    -- Parse: info string   #1 d3: N=   452 (45.2%) Q=+0.123 P= 38.4%
+    -- Parse: info string   #1 d3: N=   452 (45.2%) Q=+0.123 P= 38.4% [exact=+4]
     local mv, vis, pct, q, prior = line:match("#%d+%s+(%S+):%s+N=%s*(%d+)%s+%(%s*([%d%.]+)%%%)%s+Q=([%+%-%d%.]+)%s+P=%s*([%d%.]+)%%")
     if mv then
+      local ex = line:match("exact=([%+%-]?%d+)")
       table.insert(self.stats.candidates, {
         move = mv,
         visits = tonumber(vis) or 0,
         pct = tonumber(pct) or 0,
         value = tonumber(q) or 0,
-        prior = tonumber(prior) or 0
+        prior = tonumber(prior) or 0,
+        exact = ex and tonumber(ex) or nil
       })
       if self.on_info then self.on_info(self.stats) end
     end
@@ -421,14 +431,16 @@ function engine:handle_line(line)
 
   elseif line:find("^info string search") then
     if (self.pending_searches or 0) > 1 then return end
-    -- Parse: info string search <reason> Q <V> ... evaluations <E>
+    -- Parse: info string search <reason> Q <V> ... evaluations <E> [exact <M>]
     local reason = line:match("search%s+(%S+)")
     local val = line:match("Q%s+([%+%-%d%.]+)") or line:match("value%s+([%+%-%d%.]+)")
     local ev = line:match("evaluations%s+(%d+)")
+    local em = line:match("exact%s+([%+%-]?%d+)")
 
     if reason then self.stats.reason = reason end
     if val then self.stats.value = tonumber(val) or 0 end
     if ev then self.stats.evaluations = tonumber(ev) end
+    if em then self.stats.exact_margin = tonumber(em) end
     if self.on_info then self.on_info(self.stats) end
 
   elseif line:find("^bestmove") then

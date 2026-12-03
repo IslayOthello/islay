@@ -1,6 +1,5 @@
 #include "game.hpp"
 
-#include <array>
 #include <limits>
 
 namespace islay {
@@ -29,7 +28,6 @@ namespace islay {
   }
 
   namespace {
-    // Independent square-scanning oracle, used only by the self-test.
     Bitboard reference_flips(const Board &board, Square action) {
       if ((board.player | board.opponent) & square_bb(action))
         return 0;

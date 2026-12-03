@@ -9,7 +9,6 @@
 
 namespace islay {
   namespace {
-    // Explicit P2 scaffold; not a trained network or a strength evaluator.
     class UniformEvaluator final : public Evaluator {
     public:
       void evaluate(std::span<const Board>, std::span<Evaluation> outputs, std::stop_token) override {
@@ -32,6 +31,15 @@ namespace islay {
           return "terminal";
       }
       return "unknown";
+    }
+
+    void append_exact_margin(std::ostringstream &out, std::int8_t exact_margin, const char *prefix) {
+      if (exact_margin == kNoExactMargin)
+        return;
+      out << prefix;
+      if (exact_margin > 0)
+        out << '+';
+      out << static_cast<int>(exact_margin);
     }
   } // namespace
 
@@ -73,7 +81,6 @@ namespace islay {
     cancel();
     if (rule != Rule::Othello)
       throw std::invalid_argument("MCTS supports Rule=Othello only");
-    // Offline exploration is borrowed by synchronous self-play, never by the worker.
     if (limits.exploration)
       throw std::invalid_argument("root exploration is only supported by offline self-play");
     {
@@ -83,8 +90,6 @@ namespace islay {
     }
     if (evaluator) {
       if (cached_backend_ != evaluator || !eval_cache_) {
-        // Entry is 288 B; std::bit_floor(64 MiB / 288) yields 131,072 slots (36 MiB allocated vs 18 MiB at 32 MiB).
-        // ponytail: keep fp32 Entry + 1-way table; add fp16/2-way only if eval cache misses measurably limit NPS.
         eval_cache_     = std::make_unique<CachedEvaluator>(*evaluator, 64 * 1024 * 1024);
         cached_backend_ = evaluator;
       }
@@ -100,6 +105,7 @@ namespace islay {
       message << "info nodes " << progress.simulations << " time " << static_cast<std::uint64_t>(elapsed_us / 1000)
               << "\ninfo string search progress Q " << std::showpos << std::fixed << std::setprecision(4)
               << progress.value << std::noshowpos << " (draw rate unavailable: scalar WDL head)";
+      append_exact_margin(message, progress.exact_margin, " exact ");
       if (progress.action_count > 0) {
         std::vector<RootAction> actions(progress.actions.begin(), progress.actions.begin() + progress.action_count);
         std::sort(actions.begin(), actions.end(),
@@ -114,6 +120,7 @@ namespace islay {
           message << " " << square_to_string(action.action) << "=" << std::fixed << std::setprecision(1) << visit_pct
                   << "%/N" << action.visits << "/Q" << std::showpos << std::setprecision(3) << action.value
                   << std::noshowpos;
+          append_exact_margin(message, action.exact_margin, "/E");
         }
       }
       message << '\n';
@@ -148,8 +155,6 @@ namespace islay {
         const auto status = game_status(board);
         result.best_move  = status.moves ? lsb(status.moves) : status.forced_pass ? PASS : NOMOVE;
       }
-      // An infinite search may hit the arena cap or terminal before stop arrives.
-      // Emit the final result to progress listeners, then park without spinning until stop.
       if (infinite) {
         if (limits.progress && !stop.stop_requested()) {
           try {
@@ -175,6 +180,7 @@ namespace islay {
       message << "\ninfo string search " << (error.empty() ? stop_name(result.reason) : "error") << " Q "
               << std::setprecision(6) << result.value << " (draw rate unavailable: scalar WDL head) evaluations "
               << result.evaluations;
+      append_exact_margin(message, result.exact_margin, " exact ");
       if (result.reason == MctsStop::Terminal)
         message << "\ninfo string exact WDL win/draw/loss "
                 << (result.value > 0   ? "100/0/0"
@@ -198,6 +204,7 @@ namespace islay {
                   << ": N=" << std::setw(6) << act.visits << " (" << std::fixed << std::setprecision(1) << std::setw(4)
                   << pct << "%) Q=" << std::showpos << std::setprecision(3) << act.value << std::noshowpos
                   << " P=" << std::fixed << std::setprecision(1) << std::setw(4) << prior_p << "%";
+          append_exact_margin(message, act.exact_margin, " exact=");
         }
       }
       message << "\nbestmove " << (result.best_move == NOMOVE ? "0000" : square_to_string(result.best_move)) << '\n';
