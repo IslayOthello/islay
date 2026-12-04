@@ -611,7 +611,7 @@ function app.open_engine_settings()
   local preset_combo = Gtk.ComboBoxText()
   local presets = {
     { label = "Custom / Current", path = nil },
-    { label = "wdl-gen9.onnx", path = "./wdl-gen9.onnx" },
+    { label = "wdl-v3-gen1.onnx", path = "./wdl-v3-gen1.onnx" },
     { label = "Uniform (No Network)", path = "" },
   }
   for _, p in ipairs(presets) do preset_combo:append_text(p.label) end
