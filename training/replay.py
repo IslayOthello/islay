@@ -88,7 +88,63 @@ FORWARD = symmetry_maps()
 INVERSE = np.argsort(FORWARD, axis=1)
 
 
-def decode(records, symmetries=None, soft_policy=True):
+_NOT_A = np.uint64(0xFEFEFEFEFEFEFEFE)
+_NOT_H = np.uint64(0x7F7F7F7F7F7F7F7F)
+_ALL64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+_U64_DIRS = (
+    (1, _NOT_A),
+    (-1, _NOT_H),
+    (8, _ALL64),
+    (-8, _ALL64),
+    (9, _NOT_A),
+    (-7, _NOT_A),
+    (7, _NOT_H),
+    (-9, _NOT_H),
+)
+
+
+def _u64_shift(bb, delta, mask):
+    if delta > 0:
+        return (bb << np.uint64(delta)) & mask
+    return (bb >> np.uint64(-delta)) & mask
+
+
+def _u64_legal(player, opponent, empty):
+    moves = np.zeros_like(player)
+    for delta, mask in _U64_DIRS:
+        g = _u64_shift(player, delta, mask) & opponent
+        for _ in range(5):
+            g |= _u64_shift(g, delta, mask) & opponent
+        moves |= _u64_shift(g, delta, mask) & empty
+    return moves
+
+
+def encode_planes(board_2x8x8, input_planes=2):
+    if input_planes == 2:
+        return board_2x8x8.astype(np.float32, copy=False)
+    if input_planes != 6:
+        raise ValueError(f"unsupported input_planes: {input_planes}")
+    n = board_2x8x8.shape[0]
+    bits_u8 = np.packbits(board_2x8x8.reshape(n, 2, 64), axis=2, bitorder="little")
+    u64 = np.ascontiguousarray(bits_u8).view("<u8").reshape(n, 2)
+    p = u64[:, 0]
+    o = u64[:, 1]
+    occ = p | o
+    empty = (~occ) & _ALL64
+    leg_p = _u64_legal(p, o, empty)
+    leg_o = _u64_legal(o, p, empty)
+    frontier = np.zeros_like(p)
+    for delta, mask in _U64_DIRS:
+        frontier |= _u64_shift(empty, delta, mask)
+    frontier &= occ
+    empties_odd = ((64 - board_2x8x8.sum(axis=(1, 2, 3))) & 1).astype(np.uint64)
+    parity = np.where(empties_odd != 0, _ALL64, np.uint64(0))
+    packed6 = np.stack((p, o, leg_p, leg_o, frontier, parity), axis=1).astype("<u8", copy=False)
+    unpacked = np.unpackbits(packed6.view(np.uint8).reshape(n, 48), axis=1, bitorder="little")
+    return unpacked.reshape(n, 6, 8, 8).astype(np.float32)
+
+
+def decode(records, symmetries=None, soft_policy=True, input_planes=2):
     """Decode an entire gathered batch; bitboards stay packed on disk."""
     n = len(records)
     bits = np.stack((records["player"], records["opponent"]), axis=1).astype("<u8", copy=False)
@@ -122,8 +178,8 @@ def decode(records, symmetries=None, soft_policy=True):
     margin[margin_format] /= 127.0
     wdl = np.sign(margin)
     policy_mask = ((records["value_format"] != 2) & (legal.sum(axis=1) > 1)).astype(np.float32)
-    return {"board": board.reshape(n, 2, 8, 8).astype(np.float32), "legal": legal, "policy": policy,
-            "wdl": wdl.reshape(n, 1), "margin": margin.reshape(n, 1), "policy_mask": policy_mask,
+    return {"board": encode_planes(board.reshape(n, 2, 8, 8), input_planes=input_planes), "legal": legal,
+            "policy": policy, "wdl": wdl.reshape(n, 1), "margin": margin.reshape(n, 1), "policy_mask": policy_mask,
             "priors": priors, "action": actions, "game_id": records["game_id"].copy(), "ply": records["ply"].copy()}
 
 

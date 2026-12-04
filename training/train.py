@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from export import load_checkpoint
-from model import ARCHITECTURE, ENCODING, PARAMETERS, POLICY, PolicyValueNet, policy_value_terms
+from model import ARCHITECTURE, ARCHITECTURE_V3, MODEL_SPECS, POLICY, build_model, model_spec, policy_value_terms
 from replay import DTYPE, RECORD_BYTES, decode, validation_game
 
 
@@ -92,13 +92,34 @@ def split_games(sources, ends, seed=20260909):
     return np.concatenate(train_parts), np.concatenate(val_parts)
 
 
-def load_init_weights(model, init_path):
+def detect_init_arch(init_path):
+    init_path = Path(init_path)
+    if not init_path.is_file():
+        raise FileNotFoundError(f"init model/checkpoint not found: {init_path}")
+    if init_path.suffix.lower() != ".onnx":
+        checkpoint = torch.load(init_path, map_location="cpu", weights_only=True)
+        arch = checkpoint.get("architecture")
+        if arch not in MODEL_SPECS:
+            raise ValueError(f"unsupported checkpoint architecture: {arch}")
+        return arch
+    import onnx
+    graph = onnx.load(str(init_path))
+    meta = {p.key: p.value for p in graph.metadata_props}
+    arch = meta.get("islay.arch", ARCHITECTURE)
+    if arch not in MODEL_SPECS:
+        raise ValueError(f"unsupported ONNX architecture: {arch}")
+    return arch
+
+
+def load_init_weights(model, init_path, arch):
     init_path = Path(init_path)
     if not init_path.is_file():
         raise FileNotFoundError(f"init model/checkpoint not found: {init_path}")
 
     if init_path.suffix.lower() != ".onnx":
-        loaded, steps = load_checkpoint(init_path)
+        loaded, steps, ckpt_arch = load_checkpoint(init_path)
+        if ckpt_arch != arch:
+            raise ValueError(f"checkpoint architecture {ckpt_arch} does not match {arch}")
         model.load_state_dict(loaded.state_dict(), strict=True)
         return steps
 
@@ -107,8 +128,8 @@ def load_init_weights(model, init_path):
 
     graph = onnx.load(str(init_path))
     meta = {p.key: p.value for p in graph.metadata_props}
-    if meta.get("islay.arch") not in (None, ARCHITECTURE):
-        raise ValueError(f"unsupported ONNX architecture: {meta.get('islay.arch')}")
+    if meta.get("islay.arch") not in (None, arch):
+        raise ValueError(f"ONNX architecture {meta.get('islay.arch')} does not match {arch}")
     inits = {t.name: torch.from_numpy(numpy_helper.to_array(t).copy()) for t in graph.graph.initializer}
     state = model.state_dict()
     for name, tensor in list(state.items()):
@@ -127,7 +148,7 @@ def load_init_weights(model, init_path):
     return int(steps_str) if steps_str.isdigit() else 0
 
 
-def export_onnx(model, training_steps, output_path, overwrite=False):
+def export_onnx(model, arch, training_steps, output_path, overwrite=False):
     try:
         import onnx
     except ImportError as error:
@@ -140,10 +161,11 @@ def export_onnx(model, training_steps, output_path, overwrite=False):
     if output_path.exists() and not overwrite:
         raise ValueError("network output already exists: " + str(output_path))
 
+    spec = model_spec(arch)
     model_cpu = copy.deepcopy(model).cpu().float().eval()
     torch.onnx.export(
         model_cpu,
-        torch.zeros(2, 2, 8, 8),
+        torch.zeros(2, spec["planes"], 8, 8),
         str(output_path),
         input_names=["board"],
         output_names=["policy_logits", "wdl", "margin"],
@@ -161,8 +183,8 @@ def export_onnx(model, training_steps, output_path, overwrite=False):
         identity.update(state[name].detach().cpu().numpy().tobytes())
 
     metadata = {
-        "islay.arch": ARCHITECTURE,
-        "islay.encoding": ENCODING,
+        "islay.arch": arch,
+        "islay.encoding": spec["encoding"],
         "islay.policy": POLICY,
         "islay.value": "relative-wdl-margin-v2",
         "islay.checkpoint_sha256": identity.hexdigest(),
@@ -174,15 +196,16 @@ def export_onnx(model, training_steps, output_path, overwrite=False):
     return metadata
 
 
-def save_checkpoint(model, training_steps, path):
+def save_checkpoint(model, arch, training_steps, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     cpu_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+    param_count = sum(p.numel() for p in model.parameters())
     torch.save(
         {
             "schema": 1,
-            "architecture": ARCHITECTURE,
-            "parameters": PARAMETERS,
+            "architecture": arch,
+            "parameters": param_count,
             "training_steps": int(training_steps),
             "state_dict": cpu_state,
         },
@@ -237,11 +260,11 @@ def update_ema(ema_state, ema_decay, step, ema_every=1):
 
 
 @torch.inference_mode()
-def evaluate_split(model, sources, ends, indices, batch_size, device, wdl_w, margin_w, soft_policy, use_bf16=False):
+def evaluate_split(model, sources, ends, indices, batch_size, device, wdl_w, margin_w, soft_policy,
+                   input_planes=2, use_bf16=False):
     was_training = model.training
     model.eval()
     total_n = 0
-    board_dtype = torch.bfloat16 if use_bf16 else torch.float32
     total_pol = torch.zeros((), device=device, dtype=torch.float32)
     sum_pol = torch.zeros((), device=device, dtype=torch.float32)
     sum_kl = torch.zeros((), device=device, dtype=torch.float32)
@@ -252,15 +275,16 @@ def evaluate_split(model, sources, ends, indices, batch_size, device, wdl_w, mar
     eval_bs = max(batch_size, 512)
     for start in range(0, len(indices), eval_bs):
         chunk = indices[start : start + eval_bs]
-        batch = decode(gather_indices(sources, ends, chunk), None, soft_policy=soft_policy)
-        board = torch.from_numpy(batch["board"]).to(device, dtype=board_dtype)
+        batch = decode(gather_indices(sources, ends, chunk), None, soft_policy=soft_policy, input_planes=input_planes)
+        board = torch.from_numpy(batch["board"]).to(device)
         policy = torch.from_numpy(batch["policy"]).to(device)
         wdl = torch.from_numpy(batch["wdl"]).to(device)
         margin = torch.from_numpy(batch["margin"]).to(device)
         legal = torch.from_numpy(batch["legal"]).to(device)
         pmask = torch.from_numpy(batch["policy_mask"]).to(device)
 
-        pred_p, pred_w, pred_m = model(board)
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            pred_p, pred_w, pred_m = model(board)
         pred_p = pred_p.float()
         pred_w = pred_w.float()
         pred_m = pred_m.float()
@@ -312,9 +336,11 @@ def main():
     parser.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay (0 disables EMA, default: 0.999)")
     parser.add_argument("--ema-every", type=int, default=1, help="update EMA weights every N steps (default: 1)")
     parser.add_argument("--grad-clip", type=float, default=5.0, help="gradient norm clip (0 disables, default: 5.0)")
-    parser.add_argument("--bf16", action="store_true", help="bfloat16 forward/backward with FP32 master weights (MPS/CUDA)")
+    parser.add_argument("--bf16", action="store_true", help="bfloat16 autocast on CUDA (uses safe FP32 on MPS/CPU)")
     parser.add_argument("--preload-max-mib", type=int, default=2048,
                         help="preload replay files into RAM up to this total MiB (0 forces memmap, default: 2048)")
+    parser.add_argument("--arch", choices=tuple(MODEL_SPECS), default=None,
+                        help=f"network architecture (default: {ARCHITECTURE_V3}, or matches --init)")
     parser.add_argument("--init", type=Path, default=None, help="optional .pt checkpoint or .onnx model to warm-start")
     parser.add_argument("--save-checkpoint", type=Path, default=None, help="optional output .pt checkpoint path")
     parser.add_argument("--hard-policy", action="store_true", help="legacy one-hot policy target when temperature==0")
@@ -367,13 +393,14 @@ def main():
     np_rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
 
-    use_bf16 = bool(args.bf16 and device_name in ("mps", "cuda"))
-    model = PolicyValueNet()
-    init_steps = load_init_weights(model, args.init) if args.init else 0
-    model = model.to(device)
-    if use_bf16:
-        model = model.bfloat16()
-    model = model.train()
+    arch = args.arch or (detect_init_arch(args.init) if args.init else ARCHITECTURE_V3)
+    spec = model_spec(arch)
+    input_planes = spec["planes"]
+
+    use_bf16 = bool(args.bf16 and device_name == "cuda")
+    model = build_model(arch)
+    init_steps = load_init_weights(model, args.init, arch) if args.init else 0
+    model = model.to(device).train()
 
     use_ema = args.ema_decay > 0.0
     ema_model = copy.deepcopy(model).to(device) if use_ema else None
@@ -383,14 +410,14 @@ def main():
     ema_state = make_ema_state(ema_model, model) if ema_model is not None else None
 
     model_params = list(model.parameters())
-    master_params = [p.detach().float().clone().requires_grad_(True) for p in model_params] if use_bf16 else None
-    opt_params = master_params if use_bf16 else model_params
-    optimizer = build_optimizer(opt_params, args.optimizer, lr, args.weight_decay, args.momentum)
+    optimizer = build_optimizer(model_params, args.optimizer, lr, args.weight_decay, args.momentum)
     warmup_steps = min(500, int(target_steps * args.warmup_frac)) if target_steps >= 20 else 0
     scheduler = build_scheduler(optimizer, args.scheduler, target_steps, warmup_steps)
     soft_policy = not args.hard_policy
 
     print(json.dumps({
+        "arch": arch,
+        "planes": input_planes,
         "device": device_name,
         "bf16": use_bf16,
         "preloaded": preloaded,
@@ -427,7 +454,8 @@ def main():
                     if len(chunk) < batch_size:
                         chunk = np.concatenate((chunk, perm[: batch_size - len(chunk)]))
                     symmetries = np_rng.integers(0, 8, size=batch_size)
-                    dec = decode(gather_indices(sources, ends, chunk), symmetries, soft_policy=soft_policy)
+                    dec = decode(gather_indices(sources, ends, chunk), symmetries,
+                                 soft_policy=soft_policy, input_planes=input_planes)
                     tensors = (
                         torch.from_numpy(dec["board"]),
                         torch.from_numpy(dec["policy"]),
@@ -458,7 +486,6 @@ def main():
     best_step = 0
     last_val = None
 
-    board_dtype = torch.bfloat16 if use_bf16 else torch.float32
     val_time = 0.0
     started = time.perf_counter()
     steady_started = None
@@ -472,7 +499,7 @@ def main():
                 raise RuntimeError("data loader stopped unexpectedly")
 
             board_cpu, policy_cpu, wdl_cpu, margin_cpu, legal_cpu, pmask_cpu = item
-            board = board_cpu.to(device, dtype=board_dtype, non_blocking=pin_mem)
+            board = board_cpu.to(device, non_blocking=pin_mem)
             policy = policy_cpu.to(device, non_blocking=pin_mem)
             wdl = wdl_cpu.to(device, non_blocking=pin_mem)
             margin = margin_cpu.to(device, non_blocking=pin_mem)
@@ -480,9 +507,8 @@ def main():
             pmask = pmask_cpu.to(device, non_blocking=pin_mem)
 
             optimizer.zero_grad(set_to_none=True)
-            if use_bf16:
-                model.zero_grad(set_to_none=True)
-            pred_policy, pred_wdl, pred_margin = model(board)
+            with torch.amp.autocast(device_name, dtype=torch.bfloat16, enabled=use_bf16):
+                pred_policy, pred_wdl, pred_margin = model(board)
             policy_loss, wdl_loss, margin_loss, _ = policy_value_terms(
                 pred_policy.float(), pred_wdl.float(), pred_margin.float(),
                 policy, wdl, margin, legal, include_entropy=False)
@@ -491,21 +517,10 @@ def main():
             m_mean = margin_loss.mean()
             loss = p_mean + args.wdl_weight * w_mean + args.margin_weight * m_mean
 
-            if use_bf16:
-                loss.backward()
-                for mp, hp in zip(master_params, model_params):
-                    if hp.grad is not None:
-                        mp.grad = hp.grad.float()
-                if args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(master_params, args.grad_clip, error_if_nonfinite=False)
-                optimizer.step()
-                with torch.no_grad():
-                    torch._foreach_copy_(model_params, master_params)
-            else:
-                loss.backward()
-                if args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model_params, args.grad_clip, error_if_nonfinite=False)
-                optimizer.step()
+            loss.backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model_params, args.grad_clip, error_if_nonfinite=False)
+            optimizer.step()
 
             scheduler.step()
             if ema_state is not None and (step % args.ema_every == 0 or step == target_steps):
@@ -543,7 +558,8 @@ def main():
                 t_val0 = time.perf_counter()
                 eval_model = ema_model if ema_model is not None else model
                 last_val = evaluate_split(eval_model, sources, ends, validation_indices, batch_size, device,
-                                          args.wdl_weight, args.margin_weight, soft_policy, use_bf16=use_bf16)
+                                          args.wdl_weight, args.margin_weight, soft_policy,
+                                          input_planes=input_planes, use_bf16=use_bf16)
                 val_time += time.perf_counter() - t_val0
                 current_epoch = (step - 1) // steps_per_epoch + 1
                 print(
@@ -568,9 +584,9 @@ def main():
         selected_step = init_steps + best_step
 
     if args.save_checkpoint:
-        save_checkpoint(export_model, selected_step, args.save_checkpoint)
+        save_checkpoint(export_model, arch, selected_step, args.save_checkpoint)
 
-    metadata = export_onnx(export_model, selected_step, args.output_network, overwrite=args.overwrite)
+    metadata = export_onnx(export_model, arch, selected_step, args.output_network, overwrite=args.overwrite)
     print(json.dumps({
         "network": str(args.output_network.resolve()),
         "checkpoint": str(args.save_checkpoint.resolve()) if args.save_checkpoint else None,

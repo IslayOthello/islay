@@ -23,6 +23,30 @@ namespace islay {
     }
   }
 
+  void encode_neural_board_v3(const Board &board, std::span<float, kNeuralInputSizeV3> planes) {
+    if (board.player & board.opponent)
+      throw std::invalid_argument("neural input has overlapping discs");
+    constexpr Bitboard kNotA     = 0xFEFEFEFEFEFEFEFEULL;
+    constexpr Bitboard kNotH     = 0x7F7F7F7F7F7F7F7FULL;
+    const Bitboard     occ       = board.player | board.opponent;
+    const Bitboard     empty     = ~occ;
+    const Bitboard     leg_p     = board.moves();
+    const Bitboard     leg_o     = Board{board.opponent, board.player}.moves();
+    const Bitboard     adj_empty = ((empty << 1) & kNotA) | ((empty >> 1) & kNotH) | (empty << 8) | (empty >> 8) |
+                                   ((empty << 9) & kNotA) | ((empty >> 7) & kNotA) | ((empty << 7) & kNotH) |
+                                   ((empty >> 9) & kNotH);
+    const Bitboard     frontier  = occ & adj_empty;
+    const float        parity    = ((64 - popcount(occ)) & 1) ? 1.0f : 0.0f;
+    for (int sq = 0; sq < 64; ++sq) {
+      planes[sq]       = static_cast<float>((board.player >> sq) & 1);
+      planes[64 + sq]  = static_cast<float>((board.opponent >> sq) & 1);
+      planes[128 + sq] = static_cast<float>((leg_p >> sq) & 1);
+      planes[192 + sq] = static_cast<float>((leg_o >> sq) & 1);
+      planes[256 + sq] = static_cast<float>((frontier >> sq) & 1);
+      planes[320 + sq] = parity;
+    }
+  }
+
   bool neural_selftest() {
     std::array<float, kNeuralInputSize> input{};
     for (int side = 0; side < 2; ++side) {
@@ -34,6 +58,26 @@ namespace islay {
             if (input[i] != (i == side * 64 + symmetry_action(sq, symmetry) ? 1.0f : 0.0f))
               return false;
           }
+        }
+      }
+    }
+    std::array<float, kNeuralInputSizeV3> v3{};
+    const Board                           start = Board::start();
+    encode_neural_board_v3(start, v3);
+    if (v3[128 + 19] != 1.0f || v3[192 + 20] != 1.0f || v3[256 + 27] != 1.0f || v3[320] != 0.0f)
+      return false;
+    const Board after = start.play(19);
+    encode_neural_board_v3(after, v3);
+    if (v3[320] != 1.0f)
+      return false;
+    for (int sym = 1; sym < 8; ++sym) {
+      std::array<float, kNeuralInputSizeV3> vs{};
+      encode_neural_board_v3(after.symmetry(sym), vs);
+      for (int sq = 0; sq < 64; ++sq) {
+        const int ssq = symmetry_action(sq, sym);
+        for (int p = 0; p < 6; ++p) {
+          if (vs[p * 64 + ssq] != v3[p * 64 + sq])
+            return false;
         }
       }
     }
@@ -49,7 +93,9 @@ namespace islay {
   struct NeuralEvaluator::Impl {
     Ort::Env        env{ORT_LOGGING_LEVEL_ERROR, "islay"};
     Ort::Session    session{nullptr};
-    Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::MemoryInfo memory             = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    int             input_planes       = 2;
+    int             model_input_planes = 2;
 
     Impl(const std::string &path, bool optimize, bool allow_coreml) {
       std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -94,7 +140,13 @@ namespace islay {
         if (tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || tensor.GetShape() != shape)
           throw std::runtime_error("unexpected neural input/output shape or dtype");
       };
-      check(session.GetInputTypeInfo(0), {-1, 2, 8, 8});
+      const auto in_type   = session.GetInputTypeInfo(0);
+      const auto in_tensor = in_type.GetTensorTypeAndShapeInfo();
+      const auto in_shape  = in_tensor.GetShape();
+      if (in_tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+          (in_shape != std::vector<std::int64_t>{-1, 2, 8, 8} && in_shape != std::vector<std::int64_t>{-1, 6, 8, 8}))
+        throw std::runtime_error("unexpected neural input/output shape or dtype");
+      model_input_planes = static_cast<int>(in_shape[1]);
       check(session.GetOutputTypeInfo(0), {-1, 65});
       check(session.GetOutputTypeInfo(1), {-1, 1});
       check(session.GetOutputTypeInfo(2), {-1, 1});
@@ -126,8 +178,18 @@ namespace islay {
 
   NeuralEvaluator::NeuralEvaluator(const std::string &path, bool optimize, bool allow_coreml) :
       impl_(std::make_unique<Impl>(path, optimize, allow_coreml)) {
-    if (impl_->metadata("islay.arch") != "b8c64-v2" || impl_->metadata("islay.encoding") != "relative-2x8x8-a1-v1" ||
-        impl_->metadata("islay.policy") != "a1-h8-pass65-v1" ||
+    const auto arch = impl_->metadata("islay.arch");
+    const auto enc  = impl_->metadata("islay.encoding");
+    if (arch == "b8c64-v2" && enc == "relative-2x8x8-a1-v1") {
+      impl_->input_planes = 2;
+    } else if (arch == "b10c128-se-v3" && enc == "relative-6x8x8-a1-v1") {
+      impl_->input_planes = 6;
+    } else {
+      throw std::runtime_error("unsupported neural architecture or encoding");
+    }
+    if (impl_->model_input_planes != impl_->input_planes)
+      throw std::runtime_error("unexpected neural input/output shape or dtype");
+    if (impl_->metadata("islay.policy") != "a1-h8-pass65-v1" ||
         impl_->metadata("islay.value") != "relative-wdl-margin-v2")
       throw std::runtime_error("unsupported neural architecture or encoding");
     const auto identity = impl_->metadata("islay.checkpoint_sha256");
@@ -135,7 +197,7 @@ namespace islay {
     if (identity.size() != 64 || identity.find_first_not_of("0123456789abcdef") != std::string::npos || steps.empty() ||
         steps.size() > 20 || steps.find_first_not_of("0123456789") != std::string::npos)
       throw std::runtime_error("invalid neural checkpoint identity/training steps");
-    description_ = std::string(impl_->backend) + " b8c64-v2 checkpoint " + identity + " training_steps " + steps;
+    description_ = std::string(impl_->backend) + " " + arch + " checkpoint " + identity + " training_steps " + steps;
     if (steps.find_first_not_of('0') == std::string::npos)
       description_ += " (untrained initialization)";
     const Board board = Board::start();
@@ -153,6 +215,8 @@ namespace islay {
     const std::size_t               n            = boards.size();
     const bool                      is_coreml    = (impl_->backend == std::string_view("onnx-coreml"));
     constexpr std::size_t           kCoremlChunk = 12;
+    const int                       planes       = impl_->input_planes;
+    const std::size_t               stride       = static_cast<std::size_t>(planes) * 64;
     thread_local std::vector<float> input;
 
     for (std::size_t offset = 0; offset < n;) {
@@ -161,11 +225,16 @@ namespace islay {
       const std::size_t chunk_n    = is_coreml ? std::min(kCoremlChunk, n - offset) : n;
       const std::size_t eval_batch = is_coreml ? kCoremlChunk : n;
 
-      input.assign(eval_batch * kNeuralInputSize, 0.0f);
-      for (std::size_t i = 0; i < chunk_n; ++i)
-        encode_neural_board(boards[offset + i],
-                            std::span<float, kNeuralInputSize>(input.data() + i * kNeuralInputSize, kNeuralInputSize));
-      const std::array<std::int64_t, 4> shape{static_cast<std::int64_t>(eval_batch), 2, 8, 8};
+      input.assign(eval_batch * stride, 0.0f);
+      for (std::size_t i = 0; i < chunk_n; ++i) {
+        if (planes == 6)
+          encode_neural_board_v3(boards[offset + i],
+                                 std::span<float, kNeuralInputSizeV3>(input.data() + i * stride, kNeuralInputSizeV3));
+        else
+          encode_neural_board(boards[offset + i],
+                              std::span<float, kNeuralInputSize>(input.data() + i * stride, kNeuralInputSize));
+      }
+      const std::array<std::int64_t, 4> shape{static_cast<std::int64_t>(eval_batch), planes, 8, 8};
       auto input_tensor = Ort::Value::CreateTensor<float>(impl_->memory, input.data(), input.size(), shape.data(), 4);
       const char              *input_names[]  = {"board"};
       const char              *output_names[] = {"policy_logits", "wdl", "margin"};

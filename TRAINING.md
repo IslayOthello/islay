@@ -1,6 +1,6 @@
 # Training
 
-Train a new or warm-started `b8c64-v2` network directly from one or more raw C++ replay `.bin` files:
+Train a new `b10c128-se-v3` (default) or `b8c64-v2` network directly from one or more raw C++ replay `.bin` files:
 
 ```sh
 python3 training/train.py \
@@ -28,8 +28,9 @@ Only `--data` and `--epochs` are required. By default the trainer uses `AdamW`, 
 | `--ema-decay` | `0.999` | Exponential Moving Average decay (`0` disables EMA) |
 | `--ema-every` | `1` | Update EMA weights every `N` steps |
 | `--grad-clip` | `5.0` | Gradient norm clip threshold (`0` disables) |
-| `--bf16` | off | Run `bfloat16` forward/backward with FP32 master weights on MPS/CUDA (~1.4x faster) |
+| `--bf16` | off | Enable `bfloat16` autocast on CUDA (uses safe FP32 on MPS/CPU) |
 | `--preload-max-mib` | `2048` | Preload replay files sequentially into RAM up to this total MiB (`0` forces memmap) |
+| `--arch` | `b10c128-se-v3` (or `--init`) | Network architecture (`b10c128-se-v3` or `b8c64-v2`) |
 | `--init` | none | Optional `.pt` checkpoint or `.onnx` model to warm-start from |
 | `--save-checkpoint` | none | Optional `.pt` checkpoint output (compatible with `export.py` and `--init`) |
 | `--hard-policy` | off | Legacy mode converting `temperature == 0` samples to one-hot argmax |

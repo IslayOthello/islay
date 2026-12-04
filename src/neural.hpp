@@ -7,9 +7,11 @@
 #include "evaluator.hpp"
 
 namespace islay {
-  inline constexpr int      kNeuralInputSize = 128;
-  inline constexpr int      kNeuralMaxBatch  = 128;
+  inline constexpr int      kNeuralInputSize   = 128;
+  inline constexpr int      kNeuralInputSizeV3 = 384;
+  inline constexpr int      kNeuralMaxBatch    = 128;
   void                      encode_neural_board(const Board &board, std::span<float, kNeuralInputSize> planes);
+  void                      encode_neural_board_v3(const Board &board, std::span<float, kNeuralInputSizeV3> planes);
   [[nodiscard]] bool        neural_selftest();
   [[nodiscard]] const char *neural_backend() noexcept;
   [[nodiscard]] const char *neural_runtime_version() noexcept;

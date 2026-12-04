@@ -7,6 +7,9 @@ ENCODING = "relative-2x8x8-a1-v1"
 POLICY = "a1-h8-pass65-v1"
 PARAMETERS = 606025
 
+ARCHITECTURE_V3 = "b10c128-se-v3"
+ENCODING_V3 = "relative-6x8x8-a1-v1"
+
 
 class ConvBlock(nn.Sequential):
     def __init__(self, inputs, outputs, kernel):
@@ -14,15 +17,31 @@ class ConvBlock(nn.Sequential):
                          nn.BatchNorm2d(outputs, eps=1e-5, momentum=0.1), nn.ReLU())
 
 
-class ResidualBlock(nn.Module):
-    def __init__(self):
+class SEBlock(nn.Module):
+    def __init__(self, channels, reduction=4):
         super().__init__()
-        self.first = ConvBlock(64, 64, 3)
-        self.second = nn.Sequential(nn.Conv2d(64, 64, 3, padding=1, bias=False),
-                                    nn.BatchNorm2d(64, eps=1e-5, momentum=0.1))
+        hidden = max(8, channels // reduction)
+        self.fc = nn.Sequential(
+            nn.Conv2d(channels, hidden, 1, bias=True),
+            nn.ReLU(),
+            nn.Conv2d(hidden, channels, 1, bias=True),
+            nn.Sigmoid(),
+        )
 
     def forward(self, x):
-        return torch.relu(x + self.second(self.first(x)))
+        return x * self.fc(x.mean(dim=(2, 3), keepdim=True))
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, channels=64, use_se=False):
+        super().__init__()
+        self.first = ConvBlock(channels, channels, 3)
+        self.second = nn.Sequential(nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+                                    nn.BatchNorm2d(channels, eps=1e-5, momentum=0.1))
+        self.se = SEBlock(channels) if use_se else nn.Identity()
+
+    def forward(self, x):
+        return torch.relu(x + self.se(self.second(self.first(x))))
 
 
 class PolicyValueNet(nn.Module):
@@ -37,6 +56,38 @@ class PolicyValueNet(nn.Module):
         features = self.trunk(board)
         values = self.value(features)
         return self.policy(features), values[..., 0:1], values[..., 1:2]
+
+
+class PolicyValueNetV3(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.trunk = nn.Sequential(ConvBlock(6, 128, 3), *(ResidualBlock(128, use_se=True) for _ in range(10)))
+        self.policy = nn.Sequential(ConvBlock(128, 4, 1), nn.Flatten(), nn.Linear(256, 65))
+        self.value = nn.Sequential(ConvBlock(128, 2, 1), nn.Flatten(), nn.Linear(128, 128),
+                                   nn.ReLU(), nn.Linear(128, 2), nn.Tanh())
+
+    def forward(self, board):
+        features = self.trunk(board)
+        values = self.value(features)
+        return self.policy(features), values[..., 0:1], values[..., 1:2]
+
+
+MODEL_SPECS = {
+    ARCHITECTURE: {"cls": PolicyValueNet, "encoding": ENCODING, "planes": 2, "parameters": PARAMETERS},
+    ARCHITECTURE_V3: {"cls": PolicyValueNetV3, "encoding": ENCODING_V3, "planes": 6, "parameters": None},
+}
+
+
+def build_model(arch=ARCHITECTURE):
+    if arch not in MODEL_SPECS:
+        raise ValueError(f"unsupported architecture: {arch}")
+    return MODEL_SPECS[arch]["cls"]()
+
+
+def model_spec(arch=ARCHITECTURE):
+    if arch not in MODEL_SPECS:
+        raise ValueError(f"unsupported architecture: {arch}")
+    return MODEL_SPECS[arch]
 
 
 def encode(boards):
