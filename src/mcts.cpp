@@ -669,15 +669,6 @@ namespace islay {
           }
         }
 
-        const auto *tt_entry = probe_tt(board);
-        if (tt_entry && tt_entry->best_action != NOMOVE && n > 1) {
-          for (int i = 0; i < n; ++i) {
-            if (actions[i] == tt_entry->best_action) {
-              logits[actions[i]] += 0.8f;
-              break;
-            }
-          }
-        }
 
         std::array<float, kPolicySize> priors{};
         softmax_priors(std::span<const Square>(actions.data(), static_cast<std::size_t>(n)), logits,
