@@ -379,6 +379,9 @@ why traversal ended, even if an infinite search subsequently waited for `stop`.
 - ONNX runs sequentially with one compute thread. `stop` requests cancellation of the active
   inference; deadlines are checked between evaluations and can overrun by the current call.
   The uniform evaluator remains a protocol/testing scaffold.
+- Exact endgame searches check the deadline and `stop` during the solve. An interrupted root
+  solve returns its best completed move, or a legal fallback if no move completed.
+  The engine reports an exact margin only for a completed proof.
 
 Human perft `Time` stays in seconds and its `Nodes searched`/`Speed` remain comma-grouped.
 Search does not reuse PerftTT or change perft semantics.

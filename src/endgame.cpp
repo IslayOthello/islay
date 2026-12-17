@@ -345,8 +345,32 @@ namespace islay {
       return alpha;
     }
 
+    struct EndgameInterrupted {};
+
+    struct EndgameControl {
+      static constexpr unsigned kPollInterval = 32;
+
+      const EndgameLimits &limits;
+      unsigned             nodes = 0;
+
+      bool active() const noexcept {
+        return limits.stop.stop_possible() || limits.deadline != std::chrono::steady_clock::time_point::max();
+      }
+
+      // Unwind before a partial score can update an ancestor's transposition entry.
+      void poll() {
+        if (nodes++ % kPollInterval == 0 &&
+            (limits.stop.stop_requested() || (limits.deadline != std::chrono::steady_clock::time_point::max() &&
+                                              std::chrono::steady_clock::now() >= limits.deadline)))
+          throw EndgameInterrupted{};
+      }
+    };
+
     template<bool IsMargin>
-    int solve_exact_impl(const Board &b, Bitboard moves, int alpha, int beta, int empties) noexcept {
+    int solve_exact_impl(const Board &b, Bitboard moves, int alpha, int beta, int empties,
+                         EndgameControl *control = nullptr) {
+      if (control)
+        control->poll();
       if (empties <= 0)
         return terminal_value<IsMargin>(b);
       if (empties == 1)
@@ -373,7 +397,7 @@ namespace islay {
         const Board    passed     = b.passed();
         const Bitboard pass_moves = passed.moves();
         if (pass_moves)
-          return -solve_exact_impl<IsMargin>(passed, pass_moves, -beta, -alpha, empties);
+          return -solve_exact_impl<IsMargin>(passed, pass_moves, -beta, -alpha, empties, control);
         return terminal_value<IsMargin>(b);
       }
 
@@ -381,7 +405,7 @@ namespace islay {
         const Board nb = b.play(static_cast<Square>(lsb(moves)));
         if (empties == 5)
           return -solve4_fast<IsMargin>(nb, nb.moves(), -beta, -alpha);
-        return -solve_exact_impl<IsMargin>(nb, nb.moves(), -beta, -alpha, empties - 1);
+        return -solve_exact_impl<IsMargin>(nb, nb.moves(), -beta, -alpha, empties - 1, control);
       }
 
       constexpr int kStabilityMinEmpties = 8;
@@ -479,14 +503,14 @@ namespace islay {
         slot.best_move = static_cast<std::uint8_t>(sq);
       };
 
-      auto search_child = [&](const Board &nb, Bitboard nb_moves) noexcept -> int {
+      auto search_child = [&](const Board &nb, Bitboard nb_moves) -> int {
         int score;
         if (!searched || alpha + 1 >= beta) {
-          score = -solve_exact_impl<IsMargin>(nb, nb_moves, -beta, -alpha, empties - 1);
+          score = -solve_exact_impl<IsMargin>(nb, nb_moves, -beta, -alpha, empties - 1, control);
         } else {
-          score = -solve_exact_impl<IsMargin>(nb, nb_moves, -alpha - 1, -alpha, empties - 1);
+          score = -solve_exact_impl<IsMargin>(nb, nb_moves, -alpha - 1, -alpha, empties - 1, control);
           if (score > alpha && score < beta)
-            score = -solve_exact_impl<IsMargin>(nb, nb_moves, -beta, -alpha, empties - 1);
+            score = -solve_exact_impl<IsMargin>(nb, nb_moves, -beta, -alpha, empties - 1, control);
         }
         searched = true;
         return score;
@@ -693,19 +717,24 @@ namespace islay {
 
     template<bool IsMargin>
     RootEndgameResult solve_root_impl(const Board &b, Bitboard moves, int empties,
-                                      std::span<const Square> priority_order) noexcept {
+                                      std::span<const Square> priority_order, EndgameControl *control,
+                                      Square &best_sq) {
       if (empties <= 0)
         return {NOMOVE, terminal_value<IsMargin>(b), IsMargin};
       if (!moves) {
-        if (b.passed().has_moves())
-          return {PASS, solve_exact_impl<IsMargin>(b, 0, IsMargin ? -65 : -1, IsMargin ? 65 : 1, empties), IsMargin};
+        if (b.passed().has_moves()) {
+          best_sq = PASS;
+          return {PASS, solve_exact_impl<IsMargin>(b, 0, IsMargin ? -65 : -1, IsMargin ? 65 : 1, empties, control),
+                  IsMargin};
+        }
         return {NOMOVE, terminal_value<IsMargin>(b), IsMargin};
       }
       if (!(moves & (moves - 1))) {
-        const Square sq = static_cast<Square>(lsb(moves));
-        const Board  nb = b.play(sq);
-        const int sc = -solve_exact_impl<IsMargin>(nb, nb.moves(), IsMargin ? -65 : -1, IsMargin ? 65 : 1, empties - 1);
-        return {sq, sc, IsMargin};
+        best_sq        = static_cast<Square>(lsb(moves));
+        const Board nb = b.play(best_sq);
+        const int sc = -solve_exact_impl<IsMargin>(nb, nb.moves(), IsMargin ? -65 : -1, IsMargin ? 65 : 1, empties - 1,
+                                                   control);
+        return {best_sq, sc, IsMargin};
       }
 
       struct RootCand {
@@ -752,13 +781,13 @@ namespace islay {
       int    alpha      = IsMargin ? -65 : -1;
       int    beta       = IsMargin ? 65 : 1;
       int    best_score = IsMargin ? -65 : -2;
-      Square best_sq    = cands[0].sq;
+      best_sq           = cands[0].sq;
       if constexpr (IsMargin) {
         if (empties >= 8) {
-          const int wld = solve_exact_wld(b, empties);
+          const int wld = solve_exact_impl<false>(b, moves, -1, 1, empties, control);
           if (wld == 0) {
             for (int i = 0; i < cnt; ++i) {
-              const int sc = -solve_exact_impl<false>(cands[i].nb, cands[i].nb_moves, -1, 0, empties - 1);
+              const int sc = -solve_exact_impl<false>(cands[i].nb, cands[i].nb_moves, -1, 0, empties - 1, control);
               if (sc >= 0)
                 return {cands[i].sq, 0, true};
             }
@@ -773,11 +802,11 @@ namespace islay {
       for (int i = 0; i < cnt; ++i) {
         int sc;
         if (i == 0 || alpha + 1 >= beta) {
-          sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -beta, -alpha, empties - 1);
+          sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -beta, -alpha, empties - 1, control);
         } else {
-          sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -alpha - 1, -alpha, empties - 1);
+          sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -alpha - 1, -alpha, empties - 1, control);
           if (sc > alpha && sc < beta)
-            sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -beta, -alpha, empties - 1);
+            sc = -solve_exact_impl<IsMargin>(cands[i].nb, cands[i].nb_moves, -beta, -alpha, empties - 1, control);
         }
         if (sc > best_score) {
           best_score = sc;
@@ -793,6 +822,28 @@ namespace islay {
       return {best_sq, best_score, IsMargin};
     }
 
+    int solve_margin_impl(const Board &board, int empties, EndgameControl *control) {
+      if (empties <= 0)
+        return terminal_value<true>(board);
+      const Bitboard moves = board.moves();
+      if (empties < 8)
+        return solve_exact_impl<true>(board, moves, -65, 65, empties, control);
+      const int wld = solve_exact_impl<false>(board, moves, -1, 1, empties, control);
+      if (wld == 0)
+        return 0;
+      int lo = (wld > 0) ? 1 : -64;
+      int hi = (wld > 0) ? 64 : -1;
+      while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        const int sc  = solve_exact_impl<true>(board, moves, mid - 1, mid, empties, control);
+        if (sc >= mid)
+          lo = std::min(hi, sc);
+        else
+          hi = std::max(lo, std::min(mid - 1, sc));
+      }
+      return lo;
+    }
+
   } // namespace
 
   void clear_endgame_tt() noexcept {
@@ -803,37 +854,37 @@ namespace islay {
   }
 
   int solve_exact_wld(const Board &board, int empties) noexcept {
-    if (empties <= 0)
-      return terminal_value<false>(board);
     return solve_exact_impl<false>(board, board.moves(), -1, 1, empties);
   }
 
   int solve_exact_margin(const Board &board, int empties) noexcept {
-    if (empties <= 0)
-      return terminal_value<true>(board);
-    const Bitboard moves = board.moves();
-    if (empties < 8)
-      return solve_exact_impl<true>(board, moves, -65, 65, empties);
-    const int wld = solve_exact_wld(board, empties);
-    if (wld == 0)
-      return 0;
-    int lo = (wld > 0) ? 1 : -64;
-    int hi = (wld > 0) ? 64 : -1;
-    while (lo < hi) {
-      const int mid = lo + (hi - lo + 1) / 2;
-      const int sc  = solve_exact_impl<true>(board, moves, mid - 1, mid, empties);
-      if (sc >= mid)
-        lo = std::min(hi, sc);
-      else
-        hi = std::max(lo, std::min(mid - 1, sc));
+    return solve_margin_impl(board, empties, nullptr);
+  }
+
+  std::optional<int> solve_endgame(const Board &board, int empties, bool want_margin,
+                                   const EndgameLimits &limits) noexcept {
+    EndgameControl control{limits};
+    auto          *active = control.active() ? &control : nullptr;
+    try {
+      return want_margin ? solve_margin_impl(board, empties, active)
+                         : solve_exact_impl<false>(board, board.moves(), -1, 1, empties, active);
+    } catch (const EndgameInterrupted &) {
+      return std::nullopt;
     }
-    return lo;
   }
 
   RootEndgameResult solve_root_endgame(const Board &board, int empties, bool want_margin,
-                                       std::span<const Square> priority_order) noexcept {
-    return want_margin ? solve_root_impl<true>(board, board.moves(), empties, priority_order)
-                       : solve_root_impl<false>(board, board.moves(), empties, priority_order);
+                                       std::span<const Square> priority_order, const EndgameLimits &limits) noexcept {
+    EndgameControl control{limits};
+    auto          *active  = control.active() ? &control : nullptr;
+    Square         best_sq = NOMOVE;
+    try {
+      const auto moves = board.moves();
+      return want_margin ? solve_root_impl<true>(board, moves, empties, priority_order, active, best_sq)
+                         : solve_root_impl<false>(board, moves, empties, priority_order, active, best_sq);
+    } catch (const EndgameInterrupted &) {
+      return {best_sq, 0, false, true};
+    }
   }
 
   bool endgame_selftest() {
@@ -841,6 +892,33 @@ namespace islay {
     const Board full{0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL};
     if (solve_exact_wld(full, 0) != 0 || solve_exact_margin(full, 0) != 0)
       return false;
+
+    const Board         late{0x1f7f00166c383f23ULL, 0x00007f281205404cULL};
+    const int           late_empties = 64 - late.count();
+    const EndgameLimits expired{{}, std::chrono::steady_clock::time_point::min()};
+    EndgameControl      control{expired, EndgameControl::kPollInterval - 1};
+    try {
+      (void) solve_exact_impl<true>(late, late.moves(), -65, 65, late_empties, &control);
+      return false;
+    } catch (const EndgameInterrupted &) {
+      if (control.nodes != EndgameControl::kPollInterval + 1)
+        return false;
+    }
+
+    std::stop_source stop;
+    stop.request_stop();
+    const auto       moves = late.moves();
+    const std::array priority{static_cast<Square>(lsb(moves & (moves - 1)))};
+    for (bool margin: {false, true}) {
+      if (solve_endgame(late, late_empties, margin, expired) ||
+          solve_endgame(late, late_empties, margin, {stop.get_token()}))
+        return false;
+      const auto aborted = solve_root_endgame(late, late_empties, margin, priority, {stop.get_token()});
+      if (!aborted.interrupted || aborted.exact_margin || aborted.best_move != priority[0])
+        return false;
+      if (solve_endgame(late, late_empties, margin, {}) != (margin ? 16 : 1))
+        return false;
+    }
 
     std::uint64_t rng     = 20260910;
     int           checked = 0, wins = 0, draws = 0, losses = 0;

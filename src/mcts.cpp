@@ -571,20 +571,26 @@ namespace islay {
             priority_arr[priority_cnt++] = actions[order_idx[i]];
         }
 
-        const auto solved = solve_root_endgame(
-                board_, root_empties, want_margin,
-                std::span<const Square>(priority_arr.data(), static_cast<std::size_t>(priority_cnt)));
+        const auto solved =
+                solve_root_endgame(board_, root_empties, want_margin,
+                                   std::span<const Square>(priority_arr.data(), static_cast<std::size_t>(priority_cnt)),
+                                   {stop_, limits_.deadline});
         if (solved.best_move == NOMOVE)
           return false;
 
+        result_.best_move = solved.best_move;
+        result_.pv[0]     = solved.best_move;
+        result_.pv_length = 1;
+        if (solved.interrupted) {
+          interrupted();
+          return true;
+        }
+
         const double val     = solved.exact_margin ? static_cast<double>(margin_value(solved.score))
                                                    : static_cast<double>(solved.score);
-        result_.best_move    = solved.best_move;
         result_.value        = val;
         result_.exact_margin = solved.exact_margin ? static_cast<std::int8_t>(solved.score) : kNoExactMargin;
         result_.simulations  = 1;
-        result_.pv[0]        = solved.best_move;
-        result_.pv_length    = 1;
         for (int i = 0; i < result_.action_count; ++i) {
           if (result_.actions[i].action == solved.best_move) {
             result_.actions[i].visits       = 1;
@@ -599,19 +605,20 @@ namespace islay {
         return true;
       }
 
-      float solve_endgame_leaf(Index index, const Board &board, int empties) noexcept {
-        float leaf_val;
-        if (empties <= limits_.endgame_margin_empties) {
-          const int margin           = solve_exact_margin(board, empties);
-          leaf_val                   = margin_value(margin);
-          nodes_[index].exact_margin = static_cast<std::int8_t>(margin);
-        } else {
-          leaf_val = static_cast<float>(solve_exact_wld(board, empties));
+      bool solve_endgame_leaf(Index index, const Board &board, int empties, float &value) noexcept {
+        const bool want_margin = empties <= limits_.endgame_margin_empties;
+        const auto score       = solve_endgame(board, empties, want_margin, {stop_, limits_.deadline});
+        if (!score) {
+          interrupted();
+          return false;
         }
+        value = want_margin ? margin_value(*score) : static_cast<float>(*score);
+        if (want_margin)
+          nodes_[index].exact_margin = static_cast<std::int8_t>(*score);
         nodes_[index].state          = State::Terminal;
-        nodes_[index].terminal_value = leaf_val;
-        nodes_[index].proven         = proven_from_value(leaf_val);
-        return leaf_val;
+        nodes_[index].terminal_value = value;
+        nodes_[index].proven         = proven_from_value(value);
+        return true;
       }
 
       bool expand(Index index, const Board &board, const GameStatus &status, float &value) {
@@ -624,10 +631,8 @@ namespace islay {
           return true;
         }
         const int empties = 64 - board.count();
-        if (index != 0 && empties <= limits_.endgame_solver_empties) {
-          value = solve_endgame_leaf(index, board, empties);
-          return true;
-        }
+        if (index != 0 && empties <= limits_.endgame_solver_empties)
+          return solve_endgame_leaf(index, board, empties, value);
         const auto count = static_cast<std::size_t>(status.action_count());
         if (count > nodes_.capacity() - nodes_.size()) {
           result_.reason = MctsStop::MemoryLimit;
@@ -854,9 +859,12 @@ namespace islay {
 
           const int empties = 64 - board.count();
           if (index != 0 && empties <= limits_.endgame_solver_empties) {
-            const float val = solve_endgame_leaf(index, board, empties);
+            float      value;
+            const bool solved = solve_endgame_leaf(index, board, empties, value);
             revert_vloss(sim);
-            backprop_path(sim.path, sim.boards, sim.depth, val);
+            if (!solved)
+              break;
+            backprop_path(sim.path, sim.boards, sim.depth, value);
             ++sims_ran;
             continue;
           }
