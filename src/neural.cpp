@@ -96,8 +96,9 @@ namespace islay {
     Ort::MemoryInfo memory             = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     int             input_planes       = 2;
     int             model_input_planes = 2;
+    int             coreml_chunk       = 12;
 
-    Impl(const std::string &path, bool optimize, bool allow_coreml) {
+    Impl(const std::string &path, bool optimize, bool allow_coreml, int static_coreml_batch) {
       std::ifstream file(path, std::ios::binary | std::ios::ate);
       if (!file)
         throw std::runtime_error("cannot open EvalFile");
@@ -115,16 +116,25 @@ namespace islay {
       options.SetGraphOptimizationLevel(optimize ? ORT_ENABLE_ALL : ORT_DISABLE_ALL);
       options.AddConfigEntry("session.intra_op.allow_spinning", "0");
       options.AddConfigEntry("session.inter_op.allow_spinning", "0");
+      int batch_dim = -1;
 #if defined(ISLAY_COREML_ENABLED)
       if (allow_coreml) {
         const auto providers = Ort::GetAvailableProviders();
         if (std::find(providers.begin(), providers.end(), "CoreMLExecutionProvider") != providers.end()) {
-          options.AppendExecutionProvider("CoreML", {{"MLComputeUnits", "ALL"}});
+          if (static_coreml_batch > 0) {
+            options.AddFreeDimensionOverrideByName("batch", static_coreml_batch);
+            options.AppendExecutionProvider("CoreML", {{"MLComputeUnits", "ALL"}, {"RequireStaticInputShapes", "1"}});
+            coreml_chunk = static_coreml_batch;
+            batch_dim    = static_coreml_batch;
+          } else {
+            options.AppendExecutionProvider("CoreML", {{"MLComputeUnits", "ALL"}});
+          }
           backend = "onnx-coreml";
         }
       }
 #else
       (void) allow_coreml;
+      (void) static_coreml_batch;
 #endif
       session = Ort::Session(env, data.data(), data.size(), options);
       if (session.GetInputCount() != 1 || session.GetOutputCount() != 3)
@@ -144,12 +154,13 @@ namespace islay {
       const auto in_tensor = in_type.GetTensorTypeAndShapeInfo();
       const auto in_shape  = in_tensor.GetShape();
       if (in_tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-          (in_shape != std::vector<std::int64_t>{-1, 2, 8, 8} && in_shape != std::vector<std::int64_t>{-1, 6, 8, 8}))
+          (in_shape != std::vector<std::int64_t>{batch_dim, 2, 8, 8} &&
+           in_shape != std::vector<std::int64_t>{batch_dim, 6, 8, 8}))
         throw std::runtime_error("unexpected neural input/output shape or dtype");
       model_input_planes = static_cast<int>(in_shape[1]);
-      check(session.GetOutputTypeInfo(0), {-1, 65});
-      check(session.GetOutputTypeInfo(1), {-1, 1});
-      check(session.GetOutputTypeInfo(2), {-1, 1});
+      check(session.GetOutputTypeInfo(0), {batch_dim, 65});
+      check(session.GetOutputTypeInfo(1), {batch_dim, 1});
+      check(session.GetOutputTypeInfo(2), {batch_dim, 1});
     }
 
     std::string metadata(const char *key) {
@@ -176,8 +187,8 @@ namespace islay {
   }
   const char *neural_runtime_version() noexcept { return OrtGetApiBase()->GetVersionString(); }
 
-  NeuralEvaluator::NeuralEvaluator(const std::string &path, bool optimize, bool allow_coreml) :
-      impl_(std::make_unique<Impl>(path, optimize, allow_coreml)) {
+  NeuralEvaluator::NeuralEvaluator(const std::string &path, bool optimize, bool allow_coreml, int static_coreml_batch) :
+      impl_(std::make_unique<Impl>(path, optimize, allow_coreml, static_coreml_batch)) {
     const auto arch = impl_->metadata("islay.arch");
     const auto enc  = impl_->metadata("islay.encoding");
     if (arch == "b8c64-v2" && enc == "relative-2x8x8-a1-v1") {
@@ -214,7 +225,7 @@ namespace islay {
       return;
     const std::size_t               n            = boards.size();
     const bool                      is_coreml    = (impl_->backend == std::string_view("onnx-coreml"));
-    constexpr std::size_t           kCoremlChunk = 12;
+    const auto                      coreml_chunk = static_cast<std::size_t>(impl_->coreml_chunk);
     const int                       planes       = impl_->input_planes;
     const std::size_t               stride       = static_cast<std::size_t>(planes) * 64;
     thread_local std::vector<float> input;
@@ -222,8 +233,8 @@ namespace islay {
     for (std::size_t offset = 0; offset < n;) {
       if (stop.stop_requested())
         return;
-      const std::size_t chunk_n    = is_coreml ? std::min(kCoremlChunk, n - offset) : n;
-      const std::size_t eval_batch = is_coreml ? kCoremlChunk : n;
+      const std::size_t chunk_n    = is_coreml ? std::min(coreml_chunk, n - offset) : n;
+      const std::size_t eval_batch = is_coreml ? coreml_chunk : n;
 
       input.assign(eval_batch * stride, 0.0f);
       for (std::size_t i = 0; i < chunk_n; ++i) {
@@ -295,7 +306,7 @@ namespace islay {
   }
   const char *neural_runtime_version() noexcept { return "1.0.0-cpp"; }
 
-  NeuralEvaluator::NeuralEvaluator(const std::string &path, bool) : impl_(std::make_unique<Impl>(path)) {
+  NeuralEvaluator::NeuralEvaluator(const std::string &path, bool, bool, int) : impl_(std::make_unique<Impl>(path)) {
     description_ = std::string(neural_backend()) + " b8c64-v2";
     if (!path.empty() && path != "<empty>")
       description_ += " file " + path;

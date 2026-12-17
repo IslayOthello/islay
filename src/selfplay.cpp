@@ -52,7 +52,7 @@ namespace islay {
       if (!c.simulations || c.simulations > 1000000 || c.batch_size < 1 || c.batch_size > 64 || c.tree_bytes < 4096 ||
           !std::isfinite(c.epsilon) || c.epsilon < 0 || c.epsilon > 1 || !std::isfinite(c.alpha) || c.alpha < 0.01 ||
           c.alpha > 100 || c.temperature_plies > 128 || c.fast_simulations > c.simulations ||
-          c.adjudicate_empties > 14 || !std::isfinite(c.full_search_prob) || c.full_search_prob <= 0.0 ||
+          c.adjudicate_empties > 18 || !std::isfinite(c.full_search_prob) || c.full_search_prob <= 0.0 ||
           c.full_search_prob > 1.0)
         throw std::invalid_argument("invalid self-play config");
     }
@@ -457,8 +457,12 @@ namespace islay {
       limits.c_puct         = is_opening ? 2.5 : 1.5;
       limits.stop_on_proven = true;
       const auto result     = mcts_search(board, Rule::Othello, evaluator, limits, {}, &tree);
+      if (result.reason == MctsStop::MemoryLimit)
+        throw std::runtime_error("self-play tree budget exhausted at game " + std::to_string(id) + ", ply " +
+                                 std::to_string(current_ply) + " with " + std::to_string(result.nodes) +
+                                 " nodes; increase the tree budget");
       if (result.reason != MctsStop::SimulationLimit)
-        throw std::runtime_error("incomplete self-play search; increase tree budget");
+        throw std::runtime_error("incomplete self-play search");
       r.priors = result.network_priors;
 
       std::array<double, kPolicySize> target_w{};
@@ -625,7 +629,7 @@ namespace islay {
     if (status.terminal()) {
       final_margin  = popcount(board.player) - popcount(board.opponent);
       final_outcome = status.value;
-    } else if (empties <= 14) {
+    } else if (empties <= 18) {
       final_margin  = solve_exact_margin(board, empties);
       final_outcome = (final_margin > 0) - (final_margin < 0);
     } else {

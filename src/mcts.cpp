@@ -1063,6 +1063,8 @@ namespace islay {
     };
   } // namespace
 
+  std::size_t mcts_max_expansion_bytes() noexcept { return sizeof(Node) * kPolicySize; }
+
   MctsResult mcts_search(const Board &board, Rule rule, Evaluator &evaluator, const MctsLimits &limits,
                          std::stop_token stop, MctsTree *tree) {
     if (rule != Rule::Othello || (board.player & board.opponent) || !std::isfinite(limits.c_puct) ||

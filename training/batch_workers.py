@@ -4,6 +4,7 @@ import selectors
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -13,18 +14,23 @@ from replay import RECORD_BYTES, game_seed
 from selfplay import FRAME, config_args
 from shm_region import Region
 
-INPUT_BYTES, OUTPUT_BYTES = 512, 264
-FRAME_BYTES = FRAME.size + 128 * RECORD_BYTES
+INPUT_BYTES, OUTPUT_BYTES = 512, 67 * 4
+MAX_REPLAY_PLIES = 128
+FRAME_BYTES = FRAME.size + MAX_REPLAY_PLIES * RECORD_BYTES
 SLOT_BYTES = INPUT_BYTES + OUTPUT_BYTES + FRAME_BYTES + 16
 
 
 class Workers:
-    def __init__(self, binary, backend, config):
+    def __init__(self, binary, backend, config, openings=(), *, target_games):
         self.backend, self.config = backend, config
+        self.openings = openings
+        self.target_games = target_games
+        self.tty_progress = sys.stdout.isatty()
+        self.progress_visible = False
         self.count = config["workers"]
         self.region = Region(self.count * SLOT_BYTES)
         self.inputs = np.ndarray((self.count, 2, 8, 8), np.float32, buffer=self.region.map)
-        self.outputs = np.ndarray((self.count, 66), np.float32, buffer=self.region.map, offset=self.count * INPUT_BYTES)
+        self.outputs = np.ndarray((self.count, 67), np.float32, buffer=self.region.map, offset=self.count * INPUT_BYTES)
         self.selector = selectors.DefaultSelector()
         self.processes, self.sockets, self.logs = [], [], []
         self.metrics = {"rounds": 0, "neural_positions": 0, "padded_positions": 0,
@@ -60,18 +66,61 @@ class Workers:
             if message: messages.append(f"worker {slot}: {message}")
         return "\n".join(messages)
 
+    def clear_progress(self):
+        if self.progress_visible:
+            print("\r\033[K", end="", flush=True)
+            self.progress_visible = False
+
     def cohort(self, start):
         if start % self.count: raise ValueError("cohorts must align to fixed worker count")
         self.inputs.fill(0)
         self.outputs.fill(np.nan)
-        for slot, channel in enumerate(self.sockets): channel.sendall(b"G" + struct.pack("<Q", start + slot))
+        for slot, channel in enumerate(self.sockets):
+            game = start + slot
+            h = game_seed(self.config["seed"], game)
+            if self.openings and (h & 0xFFFFFFFF) < self.config["opening_prob"] * (1 << 32):
+                opening = self.openings[(h >> 32) % len(self.openings)]
+                channel.sendall(b"F" + struct.pack("<QQQB", game, *opening))
+            else:
+                channel.sendall(b"G" + struct.pack("<Q", game))
         active, pending, frames = set(range(self.count)), set(), {}
         requests = [0] * self.count
+        started_at = time.monotonic()
+        last_report = started_at
+        next_report = started_at + 1
+        initial_positions = self.metrics["neural_positions"]
+        last_positions = 0
+
+        def report(now):
+            nonlocal last_report, next_report, last_positions
+            positions = self.metrics["neural_positions"] - initial_positions
+            rate = (positions - last_positions) / (now - last_report)
+            finished = start + len(frames)
+            if self.tty_progress:
+                print(f"\r\033[KDatagen {finished:,}/{self.target_games:,} games | "
+                      f"{positions:,} evals | {rate:,.0f} evals/s | {now - started_at:.0f}s",
+                      end="", flush=True)
+                self.progress_visible = True
+            else:
+                print(json.dumps({"cohort_start": start, "cohort_finished": len(frames),
+                                  "cohort_games": self.count, "finished_games": finished,
+                                  "target_games": self.target_games, "neural_positions": positions,
+                                  "neural_positions_per_second": round(rate, 1),
+                                  "cohort_elapsed_seconds": round(now - started_at, 1)}), flush=True)
+            last_report, next_report, last_positions = now, now + 1, positions
+
         while active:
             deadline = time.monotonic() + self.config["timeout_ms"] / 1000
             while pending != active:
-                events = self.selector.select(max(0, deadline - time.monotonic()))
-                if not events: raise TimeoutError("cohort worker stalled or exited")
+                now = time.monotonic()
+                events = self.selector.select(max(0, min(deadline, next_report) - now))
+                if not events:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise TimeoutError("cohort worker stalled or exited")
+                    if now >= next_report:
+                        report(now)
+                    continue
                 for key, _ in events:
                     slot = key.data
                     message = key.fileobj.recv(1)
@@ -105,6 +154,10 @@ class Workers:
             self.metrics["padded_positions"] += self.count
             for slot in sorted(active): self.sockets[slot].sendall(b"A")
             pending.clear()
+            now = time.monotonic()
+            if now >= next_report:
+                report(now)
+        self.clear_progress()
         self.metrics["games"] += self.count
         return [frames[slot] for slot in range(self.count)]
 
@@ -136,5 +189,6 @@ class Workers:
 
     def __enter__(self): return self
     def __exit__(self, kind, failure, _):
+        self.clear_progress()
         if failure is not None: failure.add_note(self.diagnostics())
         self.close(abort=kind is not None)

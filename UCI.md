@@ -101,7 +101,7 @@ datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [adjudicate <E>] [no-p
 | `sims` | integer | `64` | MCTS simulations per full-search move |
 | `fast` / `fast-sims` | integer | `0` | Fast MCTS simulation budget for Playout Cap Randomization (`0` disables); fast-search records train value/margin only (`value_format=2`) |
 | `full-prob` | float | `1.0` | Probability (`0 < P <= 1`) of running a full search when `fast > 0` |
-| `adjudicate` | integer | `12` | Solve exact disc margin directly at `<= E` empties (`0..14`; `0` plays out to terminal) |
+| `adjudicate` | integer | `12` | Solve exact disc margin directly at `<= E` empties (`0..18`; `0` plays out to terminal) |
 | `no-prune` | flag | off | Disable Dirichlet noise Policy Target Pruning at root |
 | `openings` | string | `<empty>` | Optional opening book (`fen ...` or move-sequence lines) mixed with `startpos` |
 | `opening-prob` | float | `0.75` | Probability of drawing from `openings` when provided (`0..1`) |
@@ -114,6 +114,8 @@ datagen [games <N>] [sims <S>] [fast <F>] [full-prob <P>] [adjudicate <E>] [no-p
 | `resume` | flag | off | Validate existing contiguous games in `output`, trim any trailing incomplete game/bytes, and append remaining games up to `games` |
 
 Positional games count is also accepted (e.g. `datagen 50`). If a neural network is loaded (`EvalFile`), `datagen` uses that model. If no model is loaded (`EvalFile` is `<empty>`), `datagen` runs generation 0 with a randomly initialized native network. Batched MCTS reduces inference calls but changes leaf selection versus `batch 1`; set `batch 1` to preserve the sequential search behavior. Games in the output file are guaranteed to be contiguous and verified. On first `Ctrl+C` (`SIGINT`), active workers finish in-flight games, flush all contiguous data to disk, and stop cleanly so the run can be continued with `resume`.
+
+CoreML datagen uses 48-board fixed inference chunks for ONNX models with a symbolic `batch` dimension when at least 256 games remain, there are at least eight workers, and both the smallest simulation budget and the MCTS batch size are at least 12. Smaller jobs and models that fail specialization use the already loaded CoreML evaluator with 12-board chunks. Startup output reports the selected path.
 
 During execution, real-time progress lines are emitted in standard UCI `info string` format:
 ```text

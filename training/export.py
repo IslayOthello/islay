@@ -10,6 +10,14 @@ import torch
 from model import ARCHITECTURE, MODEL_SPECS, POLICY, build_model, model_spec
 
 
+def state_sha256(model):
+    digest = hashlib.sha256()
+    for name, tensor in sorted(model.state_dict().items()):
+        digest.update(name.encode())
+        digest.update(tensor.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
 def load_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     arch = checkpoint.get("architecture")

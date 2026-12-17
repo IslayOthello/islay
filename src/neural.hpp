@@ -18,7 +18,8 @@ namespace islay {
 
   class NeuralEvaluator final : public Evaluator {
   public:
-    explicit NeuralEvaluator(const std::string &path, bool optimize = true, bool allow_coreml = true);
+    explicit NeuralEvaluator(const std::string &path, bool optimize = true, bool allow_coreml = true,
+                             int static_coreml_batch = 0);
     ~NeuralEvaluator() override;
     void evaluate(std::span<const Board> boards, std::span<Evaluation> outputs, std::stop_token stop) override;
     [[nodiscard]] std::string description() const override { return description_; }

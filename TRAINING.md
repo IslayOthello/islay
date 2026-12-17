@@ -47,3 +47,5 @@ ceil(train_samples / batch) * epochs
 ```
 
 The trainer auto-selects CUDA, MPS, or CPU, trains WDL and disc-margin heads alongside soft MCTS policy distributions, evaluates each epoch on a deterministic per-game validation split, and exports the ONNX network with metadata for the C++ engine. To load it with UCI, build Islay with ONNX Runtime enabled (`-DISLAY_ONNX=ON` and `-DONNXRUNTIME_ROOT=/path/to/onnxruntime`); then use `setoption name EvalFile value /path/to/model.onnx`.
+
+On MPS, the FP32 trainer uses fused AdamW and a single reduction for the global gradient norm. The startup log reports whether the optimizer is fused.

@@ -1,45 +1,66 @@
 # Shared-model batched self-play (P7a)
 
-The opt-in P7 producer keeps **one FP32 model owner**, while independent C++ processes run
+The opt-in P7 producer keeps **one model owner**, while independent C++ processes run
 single-owner PUCT trees. POSIX shared memory carries encoded boards, network outputs and
 completed replay frames. Private socket pairs carry only small control notifications.
-Workers do not load weights or link ONNX Runtime; the UCI engine, MCTS core and single-threaded
-perft remain unchanged. The serial [P4 producer](SELFPLAY.md) stays available as the reference.
+Only the Python owner loads model weights. The serial [P4 producer](SELFPLAY.md) stays available
+as the reference.
 
 ## Run
 
-Build using [NEURAL.md](NEURAL.md), with the pinned Python dependencies. POSIX builds now also
-produce `islay-selfplay-worker`. Only the verifier/native reference requires ONNX support;
-the new worker itself has no neural runtime dependency.
+From the repository root, install `training/requirements.txt` and build the POSIX worker and verifier.
+On Apple Silicon, `ort-coreml` uses a CoreML-enabled ONNX Runtime and `torch-mps` uses Torch on the GPU.
+Both `b8c64-v2` and `b10c128-se-v3` are supported.
 
 ```sh
-_build/nn-venv/bin/python training/batched_selfplay.py \
-  --worker _build/nn/islay-selfplay-worker \
-  --verifier _build/nn/islay-selfplay \
-  --checkpoint _build/train-b/step-000002000/state.pt \
-  --model _build/trained-b/model.onnx \
-  --backend torch-mps --workers 32 --games 128 \
-  --simulations 128 --output _build/batched-replay
+cmake --build build --target islay-selfplay-worker islay-selfplay -j
+python3 training/batched_selfplay.py \
+  --worker build/islay-selfplay-worker --verifier build/islay-selfplay \
+  --model wdl-v3-gen2.onnx --backend ort-coreml \
+  --workers 16 --games 128 --simulations 64 --output build/data-gen3.bin
 ```
 
-The checkpoint and its exported ONNX file must match by checkpoint SHA256, training-step
-metadata and architecture. Startup loads/validates both and compares fixed-shape inference
-against ONNX Runtime on 132 deterministic boards plus padding. Missing MPS, mismatched assets
-or a numerical error outside atol 2e-5 / rtol 1e-4 rejects generation; no backend fallback.
-Models must be trusted single-file artifacts (checkpoint <=32 MiB, ONNX <=64 MiB).
+Islay ONNX exports can be used directly. Supply `--checkpoint` if you have the matching training
+checkpoint. The ONNX identity must then match the checkpoint file hash or the model state hash.
+Startup verifies architecture, training steps and numerical parity against CPU ONNX Runtime
+on 132 deterministic boards plus padding. FP32 uses atol 2e-5 and rtol 1e-4.
+CoreML specialization and explicit Torch FP16 use atol 5e-3 and rtol 2e-2.
+Use trusted single-file artifacts (checkpoint <=32 MiB, ONNX <=64 MiB).
 
-`ort-cpu` is the default numerical-reference backend; `torch-cpu` and `torch-mps` are explicit
-alternatives. All use FP32, contiguous tensors, eval mode, one CPU intra-op thread and no AMP,
-compilation, quantization or concurrent model calls. Torch uses
+`ort-cpu` is the default numerical-reference backend. CoreML uses fixed-shape batches and may
+use lower internal precision. The Torch backends default to FP32. Each backend uses one CPU intra-op thread and one model
+call at a time. Torch uses
 [inference mode](https://docs.pytorch.org/docs/2.12/generated/torch.autograd.grad_mode.inference_mode.html).
-The shared model is an in-process runtime object, not a set of independently loaded sessions
-whose serialized model files happen to be mapped into shared memory.
 
-Defaults: 16 workers, 128 games, 128 simulations/move, 1 MiB tree and 1 MiB neural cache per
-worker, seed 20260909, root noise fraction 0.25 / alpha 0.3, temperature prefix 16 plies.
-Worker count is bounded to 1–128. `--worker-mib` defaults to 512 and limits configured tree/cache
-capacities plus shm payload; it does **not** include Python/Torch/GPU runtime, process stacks,
-allocator overhead or actual total RSS. `--max-mib` defaults to 256 for on-disk data/assets.
+An output ending in `.bin` publishes one raw replay file when all cohorts pass verification.
+Pass it to the trainer with `--data build/data-gen3.bin`. Choose a fresh filename for each run.
+For resumable batches, use a directory as the output and pass its `shard-*/samples.bin` files
+to the trainer. Both modes report percent complete, throughput and ETA after each cohort.
+During a cohort, progress updates every second with finished games and inference throughput.
+Interactive terminals update one line. Redirected logs receive one JSON record per update.
+
+### Use generated openings
+
+Generate a balanced FEN book using the same model as self-play.
+
+```sh
+python3 training/generate_openings.py --model wdl-v3-gen2.onnx \
+  --count 1000 --plies 8 --max-abs-wdl 0.35 --output build/openings-v3.txt
+```
+
+Add `--openings build/openings-v3.txt --opening-prob 0.75` to the datagen command.
+Set `--opening-prob 1` to start every game from the book. The seed and game ID determine
+the choice, and directory output records the book hash and probability for resume.
+
+Defaults include 16 workers, 128 games, 128 simulations per move and 1 MiB of neural cache per
+worker. The script sizes each tree for the requested simulations using the worker's reported
+maximum expansion size. `--tree-mib` overrides it. The startup log prints the selected limits.
+`--worker-mib` caps the combined tree/cache capacity and shared-memory payload. It defaults to
+one quarter of installed RAM, bounded to 512–4096 MiB. Actual process memory also includes
+the model, transposition tables and temporary allocations.
+
+For a single `.bin`, the default storage limit covers the requested games at maximum replay
+length. For shards the default remains 256 MiB. Set `--max-mib` for an explicit cap.
 
 ## Deterministic cohorts, not a shared tree
 
@@ -62,7 +83,7 @@ shard. There is deliberately no partially filled final cohort or immediate repla
 finished game with a new one. This trades tail utilization for reproducible batch shape and
 bounded recovery. Metrics distinguish real `neural_positions` from `padded_positions`.
 
-Repeat the same command with a larger whole-cohort `--games` target to resume/append. All
+For directory output, repeat the same command with a larger whole-cohort `--games` target to resume. All
 completed shard bytes remain immutable. Model/ONNX hashes, backend, batch width, worker and
 verifier binaries, generation config, Python/runtime versions and source fingerprints are
 checked before resume. Changing backend or cohort width requires a new dataset. Exact replay
@@ -80,11 +101,14 @@ and [shm_unlink](https://developer.apple.com/library/archive/documentation/Syste
 No named semaphore, public socket listener, reusable global model key or Python resource-tracker
 process is needed. Darwin's page-rounded shm size is accepted with a bounded size check.
 
-Private protocol v1 has 72,504 payload bytes per worker: 128 input floats, 66 output floats,
-a maximum 128-ply replay frame and two uint64 cache counters. Arrays are separate contiguous
+The shared-memory protocol has 72,508 payload bytes per worker. Each slot holds 128 input floats,
+67 output floats (policy, WDL and margin), a maximum 128-ply replay frame and two uint64 cache counters.
+The Python owner derives the six v3 feature planes from the two board planes in shared memory.
+Arrays are separate contiguous
 regions, not serialized Python objects. Local peers must be little-endian with FP32 floats.
 Release/acquire fences and socket request/acknowledgement establish ownership handoffs; a
-worker cannot overwrite an input while the model is consuming it. This is not a network
+worker cannot overwrite an input while the model is consuming it. Protocol v2 adds an opening
+command carrying the starting board and side to move. This is not a network
 service and is not designed to accept untrusted external clients.
 
 The controller rejects malformed messages, frames, overlapping/bad board encodings and
@@ -114,7 +138,7 @@ Seven alternating paired rounds each retain the median of three repetitions, aft
 This isolates byte-source cost; it does not pretend that sharing serialized bytes also shares
 the parsed graph, packed weights or runtime session.
 
-`training/batch_bench.py` compares the serial C++ producer with shm ORT batch 8 and Torch MPS
+`training/batch_bench.py` compared the serial C++ producer with shm ORT batch 8 and Torch MPS
 batches 8/16/32. Each round starts the same game IDs/seed/model and uses equal simulations per
 move. It warms one full round, then retains five alternating-order rounds of 32 games each.
 Every raw replay is C++-verified; each variant must reproduce its own replay hash across rounds.
@@ -154,24 +178,13 @@ creating one runtime session per worker backed by shared serialized model bytes.
 ## Tests
 
 ```sh
-_build/nn-venv/bin/python training/batched_selfplay_test.py \
-  --worker _build/nn/islay-selfplay-worker --verifier _build/nn/islay-selfplay \
-  --model _build/trained-b/model.onnx --checkpoint _build/train-b/step-000002000/state.pt \
-  --output _build/batch-tests
-_build/nn-venv/bin/python training/batch_fault_test.py --worker _build/nn/islay-selfplay-worker
-_build/nn-venv/bin/python training/batch_recovery_test.py \
-  --worker _build/nn/islay-selfplay-worker --verifier _build/nn/islay-selfplay \
-  --model _build/trained-b/model.onnx --checkpoint _build/train-b/step-000002000/state.pt \
-  --backend torch-mps --output _build/batch-recovery
-_build/nn-venv/bin/python training/model_load_bench.py \
-  --model _build/trained-b/model.onnx --output _build/model-load-bench
-_build/nn-venv/bin/python training/batch_bench.py \
-  --worker _build/nn/islay-selfplay-worker --verifier _build/nn/islay-selfplay \
-  --model _build/trained-b/model.onnx --checkpoint _build/train-b/step-000002000/state.pt \
-  --rounds 5 --games 32 --simulations 8 --output _build/batch-bench
+python3 training/batched_selfplay_test.py \
+  --worker build/islay-selfplay-worker --verifier build/islay-selfplay \
+  --model wdl-v3-gen2.onnx --backend torch-mps
 ```
 
-Tests cover native C++ ORT versus shm ORT batch-1 byte parity; fixed-cohort resume for ORT,
+The smoke test compares a two-cohort run with a resumed run byte for byte. Historical v2
+tests covered native C++ ORT versus shm ORT batch-1 byte parity; fixed-cohort resume for ORT,
 Torch CPU and MPS; independent scalar replay oracle; corrupted shards, config mismatch,
 partial-cohort requests and storage/worker caps; NaN/model exceptions, worker crash/stall and server disappearance.
 Hard-kill recovery verifies immutable committed shards and byte-identical continuation.

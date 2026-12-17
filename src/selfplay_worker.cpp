@@ -157,7 +157,8 @@ int main(int argc, char **argv) {
   std::signal(SIGPIPE, SIG_IGN);
   try {
     if (argc == 2 && std::string(argv[1]) == "--identity") {
-      std::cout << "{\"protocol\":\"islay-shm-v1\",\"slot_bytes\":" << kSlotBytes << "}\n";
+      std::cout << "{\"protocol\":\"islay-shm-v2\",\"slot_bytes\":" << kSlotBytes
+                << ",\"max_expansion_bytes\":" << islay::mcts_max_expansion_bytes() << "}\n";
       return 0;
     }
     std::map<std::string, std::string> options{{"--shm-fd", ""},
@@ -199,17 +200,27 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("worker descriptors must differ");
     SharedEvaluator evaluator(memory, control, workers, slot, integer(options["--timeout-ms"], 100, 120000));
     close(memory);
-    islay::CachedEvaluator cache(evaluator, cache_bytes);
     evaluator.send('V');
     char command;
     while (evaluator.receive(&command, 1, true)) {
       if (command == 'Q')
         break;
-      if (command != 'G')
+      if (command != 'G' && command != 'F')
         throw std::runtime_error("worker expected game command");
       std::uint64_t id;
       evaluator.receive(&id, sizeof(id));
-      const auto records = islay::selfplay_game(id, cache, config);
+      islay::Board board = islay::Board::start();
+      std::uint8_t stm   = 0;
+      if (command == 'F') {
+        evaluator.receive(&board.player, sizeof(board.player));
+        evaluator.receive(&board.opponent, sizeof(board.opponent));
+        evaluator.receive(&stm, sizeof(stm));
+        if (board.count() < 4)
+          throw std::invalid_argument("worker opening has fewer than four discs");
+      }
+      islay::CachedEvaluator cache(evaluator, cache_bytes);
+      const auto             records =
+              islay::selfplay_game(id, cache, config, board, stm, static_cast<std::uint16_t>(board.count() - 4));
       evaluator.publish(id, config, records, cache);
     }
     close(control);

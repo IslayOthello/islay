@@ -820,8 +820,8 @@ namespace islay {
               return;
             }
           } else if (tok == "adjudicate" || tok == "adj") {
-            if (!(is >> adjudicate_empties) || adjudicate_empties > 14) {
-              out_ << "info error: invalid adjudicate empties (0..14)\n";
+            if (!(is >> adjudicate_empties) || adjudicate_empties > 18) {
+              out_ << "info error: invalid adjudicate empties (0..18)\n";
               return;
             }
           } else if (tok == "no-prune") {
@@ -977,9 +977,29 @@ namespace islay {
         std::shared_ptr<Evaluator> eval_backend;
         if (neural_) {
           eval_backend = neural_;
-          out_ << "info string datagen using trained evaluator: " << neural_->description()
-               << (use_coreml_batcher ? " (central CoreML batcher)" : (per_thread_onnx ? " (per-thread onnx-cpu)" : ""))
-               << "\n";
+          int        coreml_batch = 0;
+          const auto min_sims     = fast_sims && full_search_prob < 1.0 ? fast_sims : sims;
+          if (use_coreml_batcher && games - resume_info.complete_games >= 256 && threads >= 8 &&
+              std::min(batch_size, min_sims) >= 12) {
+            constexpr int chunk = 48;
+            try {
+              auto fixed = std::make_shared<NeuralEvaluator>(options_.eval_file, true, true, chunk);
+              if (fixed->description() != neural_->description())
+                throw std::runtime_error("EvalFile changed after it was loaded");
+              eval_backend = std::move(fixed);
+              coreml_batch = chunk;
+            } catch (const std::exception &e) {
+              out_ << "info string datagen CoreML specialization unavailable: " << e.what() << "\n";
+            }
+          }
+          out_ << "info string datagen using trained evaluator: " << eval_backend->description();
+          if (coreml_batch)
+            out_ << " (central CoreML fixed batch " << coreml_batch << ")";
+          else if (use_coreml_batcher)
+            out_ << " (central CoreML batcher)";
+          else if (per_thread_onnx)
+            out_ << " (per-thread onnx-cpu)";
+          out_ << "\n";
         } else {
           auto gen0_net = std::make_shared<NativeNeuralNet>();
           eval_backend  = std::make_shared<NativeNeuralEvaluator>(gen0_net, true);

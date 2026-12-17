@@ -93,6 +93,7 @@ namespace islay {
   [[nodiscard]] MctsResult mcts_search(const Board &board, Rule rule, Evaluator &evaluator,
                                        const MctsLimits &limits = {}, std::stop_token stop = {},
                                        MctsTree *tree = nullptr);
+  [[nodiscard]] std::size_t mcts_max_expansion_bytes() noexcept;
   [[nodiscard]] bool       mcts_selftest();
 
 } // namespace islay

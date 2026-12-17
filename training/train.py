@@ -3,7 +3,6 @@
 
 import argparse
 import copy
-import hashlib
 import json
 import math
 import queue
@@ -15,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from export import load_checkpoint
+from export import load_checkpoint, state_sha256
 from model import ARCHITECTURE, ARCHITECTURE_V3, MODEL_SPECS, POLICY, build_model, model_spec, policy_value_terms
 from replay import DTYPE, RECORD_BYTES, decode, validation_game
 
@@ -176,18 +175,12 @@ def export_onnx(model, arch, training_steps, output_path, overwrite=False):
     )
 
     graph = onnx.load(str(output_path))
-    state = model_cpu.state_dict()
-    identity = hashlib.sha256()
-    for name in sorted(state):
-        identity.update(name.encode())
-        identity.update(state[name].detach().cpu().numpy().tobytes())
-
     metadata = {
         "islay.arch": arch,
         "islay.encoding": spec["encoding"],
         "islay.policy": POLICY,
         "islay.value": "relative-wdl-margin-v2",
-        "islay.checkpoint_sha256": identity.hexdigest(),
+        "islay.checkpoint_sha256": state_sha256(model_cpu),
         "islay.training_steps": str(training_steps),
     }
     onnx.helper.set_model_props(graph, metadata)
@@ -219,8 +212,20 @@ def build_optimizer(params, kind, lr, weight_decay, momentum):
     no_decay = [p for p in params if p.ndim < 2]
     groups = [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
     if kind == "adamw":
+        if params and params[0].device.type == "mps":
+            return torch.optim.AdamW(groups, lr=lr, fused=True)
         return torch.optim.AdamW(groups, lr=lr, foreach=True)
     return torch.optim.SGD(groups, lr=lr, momentum=momentum, foreach=True)
+
+
+@torch.no_grad()
+def clip_grad_norm_mps(params, limit):
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return
+    # One norm replaces the per-parameter norm dispatches on MPS.
+    norm = torch.linalg.vector_norm(torch.cat([grad.reshape(-1) for grad in grads]))
+    torch._foreach_mul_(grads, (limit / (norm + 1e-6)).clamp_max(1.0))
 
 
 def build_scheduler(optimizer, kind, target_steps, warmup_steps, min_lr_ratio=0.05):
@@ -427,6 +432,7 @@ def main():
         "validation_samples": len(validation_indices),
         "epochs": args.epochs,
         "optimizer": args.optimizer,
+        "fused_optimizer": bool(optimizer.defaults.get("fused")),
         "scheduler": args.scheduler,
         "lr": lr,
         "batch": batch_size,
@@ -489,6 +495,7 @@ def main():
     val_time = 0.0
     started = time.perf_counter()
     steady_started = None
+    clip_grad_norm = clip_grad_norm_mps if device_name == "mps" else torch.nn.utils.clip_grad_norm_
 
     try:
         for step in range(1, target_steps + 1):
@@ -519,7 +526,7 @@ def main():
 
             loss.backward()
             if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model_params, args.grad_clip, error_if_nonfinite=False)
+                clip_grad_norm(model_params, args.grad_clip)
             optimizer.step()
 
             scheduler.step()

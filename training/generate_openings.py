@@ -6,6 +6,8 @@ from pathlib import Path
 import random
 import numpy as np
 
+from replay import encode_planes
+
 
 MASK_NOT_A = 0xFEFEFEFEFEFEFEFE
 MASK_NOT_H = 0x7F7F7F7F7F7F7F7F
@@ -95,7 +97,7 @@ def board_to_fen(black, white):
 
 def boards_to_tensor(pairs):
     n = len(pairs)
-    arr = np.zeros((n, 2, 8, 8), dtype=np.float32)
+    arr = np.zeros((n, 2, 8, 8), dtype=np.uint8)
     for i, (player, opponent) in enumerate(pairs):
         for sq in range(64):
             bit = 1 << sq
@@ -111,15 +113,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, default=20000, help="target number of openings")
     parser.add_argument("--plies", type=int, default=8, help="even number of random plies (default: 8)")
-    parser.add_argument("--model", type=Path, default=Path("wdl-gen9.onnx"), help="ONNX model for balance filter")
+    parser.add_argument("--model", type=Path, help="optional ONNX model for balance filter")
     parser.add_argument("--max-abs-wdl", type=float, default=0.35, help="max |wdl| to keep opening")
     parser.add_argument("--seed", type=int, default=20261203, help="RNG seed")
-    parser.add_argument("--base", type=Path, default=Path("openings_large.txt"), help="optional existing openings to seed")
+    parser.add_argument("--base", type=Path, help="optional existing openings to seed")
     parser.add_argument("--output", type=Path, default=Path("openings_20k.txt"), help="output openings file")
     args = parser.parse_args()
 
     if args.plies % 2 != 0 or args.plies < 2:
         parser.error("--plies must be an even integer >= 2")
+    if args.count < 1 or not 0 <= args.max_abs_wdl <= 1:
+        parser.error("expected a positive count and a WDL limit in [0, 1]")
+    if args.model is not None and not args.model.is_file():
+        parser.error(f"ONNX model not found: {args.model}")
 
     rng = random.Random(args.seed)
     seen = set()
@@ -141,9 +147,14 @@ def main():
                     lines.append(raw.strip())
 
     sess = None
+    planes = None
     if args.model and args.model.is_file():
         import onnxruntime as ort
         sess = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
+        shape = sess.get_inputs()[0].shape[1:]
+        if shape not in ([2, 8, 8], [6, 8, 8]):
+            parser.error("expected an Islay ONNX model with two or six board planes")
+        planes = shape[0]
 
     start_b = (1 << 28) | (1 << 35)
     start_w = (1 << 27) | (1 << 36)
@@ -162,7 +173,7 @@ def main():
                 lines.append(board_to_fen(b, w))
             pending.clear()
             return
-        x = boards_to_tensor(pending)
+        x = encode_planes(boards_to_tensor(pending), planes)
         _, wdl, _ = sess.run(None, {"board": x})
         for (b, w), val in zip(pending, wdl[:, 0]):
             if abs(float(val)) <= args.max_abs_wdl:
@@ -202,7 +213,7 @@ def main():
             continue
         seen.add(key)
         pending.append((p, o))
-        if len(pending) >= 512:
+        if len(pending) >= min(512, max(32, args.count - len(lines))):
             flush_pending()
 
     flush_pending()
