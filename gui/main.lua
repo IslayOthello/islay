@@ -26,9 +26,11 @@ local app = {
     { label = "1K nodes",  nodes = 1000 },
     { label = "10K nodes", nodes = 10000 },
     { label = "50K nodes", nodes = 50000 },
-    { label = "500 ms",    movetime = 500 }
+    { label = "500K nodes",  nodes = 500000 },
+    { label = "1M nodes",  nodes = 1000000 },
+    { label = "500 ms",    movetime = 500 },
   },
-  selected_budget = 2,
+  selected_budget = 5,
 
   -- State
   ai_delay = 0,
@@ -179,13 +181,8 @@ function love.update(dt)
 end
 
 function app.trigger_ai_search()
-  app.engine:sync_position(app.board:to_uci_moves())
-  local b = app.budgets[app.selected_budget]
-  if b.movetime then
-    app.engine:search_movetime(b.movetime)
-  else
-    app.engine:search_nodes(b.nodes)
-  end
+  app.engine:sync_position(app.board:to_uci_moves(), app.board.initial_fen, app.board.initial_stm)
+  app.engine:search_play(app.board, app.budgets[app.selected_budget])
 end
 
 function love.draw()
@@ -282,7 +279,8 @@ function app.draw_menus()
         { label = "AI Level: Casual (1K nodes)", checked = (app.selected_budget == 1), action = "budget_1" },
         { label = "AI Level: Club (10K nodes)", checked = (app.selected_budget == 2), action = "budget_2" },
         { label = "AI Level: Master (50K nodes)", checked = (app.selected_budget == 3), action = "budget_3" },
-        { label = "AI Level: Time (500 ms)", checked = (app.selected_budget == 4), action = "budget_4" }
+        { label = "AI Level: Time (500 ms)", checked = (app.selected_budget == 4), action = "budget_4" },
+        { label = "AI Level: 1M nodes", checked = (app.selected_budget == 5), action = "budget_5" }
       }
     },
     {
@@ -811,6 +809,7 @@ function app.handle_action(act)
   elseif act == "budget_2" then app.selected_budget = 2; app.set_status("AI Level: 10K nodes")
   elseif act == "budget_3" then app.selected_budget = 3; app.set_status("AI Level: 50K nodes")
   elseif act == "budget_4" then app.selected_budget = 4; app.set_status("AI Level: 500 ms")
+  elseif act == "budget_5" then app.selected_budget = 5; app.set_status("AI Level: 1M nodes")
   elseif act == "shortcuts" then
     app.set_status("Cmd+N: New, Cmd+Z: Undo, Cmd+Y: Redo, H: Hint, P: Perft, Space: Pass", 6.0)
   elseif act == "about" then

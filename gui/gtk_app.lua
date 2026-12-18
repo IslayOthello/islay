@@ -43,11 +43,13 @@ local app = {
     { label = "1K nodes",   nodes = 1000 },
     { label = "10K nodes",  nodes = 10000 },
     { label = "50K nodes",  nodes = 50000 },
+    { label = "500K nodes",   nodes = 500000 },
+    { label = "1M nodes",   nodes = 1000000 },
     { label = "500 ms",     movetime = 500 },
     { label = "2000 ms",    movetime = 2000 },
     { label = "Infinite",   infinite = true },
   },
-  selected_budget = 2,
+  selected_budget = 4,
 
   -- Engine & Observer Settings
   engine_opts = {
@@ -210,17 +212,8 @@ function app.trigger_ai()
   app.stop_only = false
   app.searched_turn = app.board.turn
   app.sync_engine()
-  local bgt = app.budgets[app.selected_budget]
-  if bgt.infinite then
-    app.engine:search_infinite()
-    app.set_status("Islay is thinking (go infinite — click Stop to play)...")
-  elseif bgt.nodes then
-    app.engine:search_nodes(bgt.nodes)
-    app.set_status("Islay is thinking (" .. bgt.label .. ")...")
-  else
-    app.engine:search_movetime(bgt.movetime)
-    app.set_status("Islay is thinking (" .. bgt.label .. ")...")
-  end
+  local _, status = app.engine:search_play(app.board, app.budgets[app.selected_budget])
+  app.set_status(status)
   app.refresh_ui()
 end
 
@@ -1791,6 +1784,9 @@ function app.build_ui()
   end)
   add_menu_item(view_menu, "Toggle Winrate Curve", accel, "<Primary>3", function()
     app.show_graph = not app.show_graph; app.refresh_ui()
+  end)
+  add_menu_item(view_menu, "Toggle Eval Bar", nil, nil, function()
+    app.gauge_da:set_visible(not app.gauge_da:get_visible())
   end)
   local view_root = Gtk.MenuItem.new_with_label("View")
   view_root:set_submenu(view_menu)

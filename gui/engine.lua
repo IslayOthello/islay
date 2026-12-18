@@ -263,6 +263,20 @@ function engine:search_infinite()
   return self:send("go infinite")
 end
 
+function engine:search_play(position, budget)
+  local _, _, empties = position:get_counts()
+  if position.rule == "Othello" and empties <= 18 then
+    -- Finite search invokes the exact root solver before spending the node budget.
+    return self:search_nodes(1), "Solving endgame..."
+  elseif budget.infinite then
+    return self:search_infinite(), "Islay is thinking (go infinite — click Stop to play)..."
+  elseif budget.nodes then
+    return self:search_nodes(budget.nodes), "Islay is thinking (" .. budget.label .. ")..."
+  else
+    return self:search_movetime(budget.movetime), "Islay is thinking (" .. budget.label .. ")..."
+  end
+end
+
 function engine:perft(depth)
   if not self:is_connected() then return false end
   self.perft_results = {

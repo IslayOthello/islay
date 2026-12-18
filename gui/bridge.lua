@@ -13,9 +13,11 @@ local state = {
     { label = "1K nodes",  nodes = 1000 },
     { label = "10K nodes", nodes = 10000 },
     { label = "50K nodes", nodes = 50000 },
-    { label = "500 ms",    movetime = 500 }
+    { label = "500k nodes",  nodes = 500000 },
+    { label = "1M nodes",  nodes = 1000000 },
+    { label = "500 ms",    movetime = 500 },
   },
-  selected_budget = 2,
+  selected_budget = 5,
   hint_move = nil,
   is_thinking = false,
   status_msg = "Ready"
@@ -131,9 +133,7 @@ local function handle_cmd(req)
 
   elseif cmd == "trigger_ai" then
     if b.game_over or state.is_thinking then return get_full_state() end
-    state.is_thinking = true
-    state.status_msg = "Islay is thinking..."
-    state.eng:sync_position(b:to_uci_moves())
+    state.eng:sync_position(b:to_uci_moves(), b.initial_fen, b.initial_stm)
 
     local budget = state.budgets[state.selected_budget]
     state.eng.on_bestmove = function(bm, stats)
@@ -175,11 +175,7 @@ local function handle_cmd(req)
       end
     end
 
-    if budget.movetime then
-      state.eng:search_movetime(budget.movetime)
-    else
-      state.eng:search_nodes(budget.nodes)
-    end
+    state.is_thinking, state.status_msg = state.eng:search_play(b, budget)
     return get_full_state()
 
   elseif cmd == "pass" then
@@ -262,7 +258,8 @@ local function handle_cmd(req)
     return get_full_state()
 
   elseif cmd == "set_budget" then
-    state.selected_budget = req.idx or 2
+    if type(req.idx) ~= "number" or not state.budgets[req.idx] then return get_full_state() end
+    state.selected_budget = req.idx
     state.status_msg = "AI Level: " .. state.budgets[state.selected_budget].label
     return get_full_state()
 
