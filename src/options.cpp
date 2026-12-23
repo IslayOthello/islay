@@ -123,6 +123,18 @@ namespace islay {
                          o.mcts_adaptive_time = iequals(v, "true");
                          return true;
                        }},
+            OptionSpec{"MctsAsyncBatch",
+                       "check",
+                       "false",
+                       {},
+                       0,
+                       0,
+                       [](Options &o, const std::string &v) {
+                         if (!iequals(v, "true") && !iequals(v, "false"))
+                           return false;
+                         o.mcts_async_batch = iequals(v, "true");
+                         return true;
+                       }},
             OptionSpec{"PerftHash",
                        "spin",
                        "512",

@@ -65,6 +65,7 @@ option name MctsBatch type spin default 12 min 1 max 16
 option name MctsQAwareStop type check default true
 option name MctsRootHalving type check default false
 option name MctsAdaptiveTime type check default false
+option name MctsAsyncBatch type check default false
 option name PerftHash type spin default 512 min 1 max 65536
 uciok
 ```
@@ -208,6 +209,7 @@ setoption name <name> value <value>
 | MctsQAwareStop | check | true | Only early-stop timed search when the visit leader also leads runner-up Q by at least 0.05 |
 | MctsRootHalving | check | false | Try deterministic sequential halving over up to eight root moves ordered by policy prior |
 | MctsAdaptiveTime | check | false | Use soft and hard deadlines for Fischer search before the exact endgame |
+| MctsAsyncBatch | check | false | Prepare the next group of MCTS leaves while the neural backend evaluates the current group |
 | PerftHash | spin | 512 | Integer MiB from 1 to 65536 |
 
 Root halving shares each round's simulations among the remaining candidates and
@@ -220,6 +222,10 @@ Adaptive timing treats the usual Fischer allocation as a soft deadline. It can
 extend to 1.5 times that allocation, capped at 30% of usable clock time. The
 soft stop requires three spaced checks with the same visit leader and a clear
 lead in visits and Q. This option applies above 18 empties with root halving off.
+
+With a loaded network, `MctsBatch` above 1, and root halving off,
+`MctsAsyncBatch` overlaps the first inference call of each pair of batches
+with selection for the second batch. Only one inference call runs at a time.
 
 Changing an option clears the cache. Changing `PerftHash` resizes it.
 Allocation is rounded down to a power-of-two number of entries.

@@ -20,6 +20,7 @@ namespace islay {
     bool        mcts_q_aware_stop = true;
     bool        mcts_root_halving = false;
     bool        mcts_adaptive_time = false;
+    bool        mcts_async_batch   = false;
     std::string eval_file;
   };
 

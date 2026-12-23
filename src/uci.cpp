@@ -552,6 +552,7 @@ namespace islay {
         limits.batch_size             = options_.mcts_batch;
         limits.q_aware_early_stop     = options_.mcts_q_aware_stop;
         limits.root_halving           = options_.mcts_root_halving;
+        limits.async_batch            = options_.mcts_async_batch;
         limits.endgame_solver_empties = 16;
         limits.endgame_margin_empties = 12;
         limits.root_endgame_empties   = 18;

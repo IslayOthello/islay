@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "endgame.hpp"
@@ -47,6 +52,59 @@ namespace islay {
   };
 
   namespace {
+
+    class BatchInference {
+    public:
+      explicit BatchInference(Evaluator &evaluator) : worker_([this, &evaluator](std::stop_token shutdown) {
+        std::unique_lock lock(mutex_);
+        while (ready_.wait(lock, shutdown, [&] { return pending_; })) {
+          lock.unlock();
+          try {
+            evaluator.evaluate(boards_, outputs_, cancel_.get_token());
+          } catch (...) {
+            error_ = std::current_exception();
+          }
+          lock.lock();
+          pending_ = false;
+          ready_.notify_all();
+        }
+      }) {}
+
+      ~BatchInference() { cancel_.request_stop(); }
+
+      void submit(std::span<const Board> boards, std::span<Evaluation> outputs) {
+        const std::lock_guard lock(mutex_);
+        boards_   = boards;
+        outputs_  = outputs;
+        pending_  = true;
+        ready_.notify_all();
+      }
+
+      void wait(MctsClock::time_point deadline, std::stop_token stop) {
+        std::unique_lock lock(mutex_);
+        const auto done = [&] { return !pending_; };
+        const bool completed = deadline == MctsClock::time_point::max() ? ready_.wait(lock, stop, done)
+                                                                        : ready_.wait_until(lock, stop, deadline, done);
+        if (!completed) {
+          lock.unlock();
+          cancel_.request_stop();
+          lock.lock();
+          ready_.wait(lock, done);
+        }
+        if (error_)
+          std::rethrow_exception(error_);
+      }
+
+    private:
+      std::mutex                  mutex_;
+      std::condition_variable_any ready_;
+      std::span<const Board>      boards_;
+      std::span<Evaluation>       outputs_;
+      std::stop_source            cancel_;
+      std::exception_ptr          error_;
+      bool                        pending_ = false;
+      std::jthread                worker_;
+    };
 
     Index find_subtree(const std::vector<Node> &nodes, Index cur_idx, const Board &cur_board, const Board &target,
                        int depth_limit, bool is_root = true) {
@@ -386,13 +444,16 @@ namespace islay {
               };
 
               if (limits_.batch_size > 1) {
+                std::optional<BatchInference> inference;
+                if (limits_.async_batch && !limits_.root_halving && !limits_.exploration)
+                  inference.emplace(evaluator_);
                 for (std::uint64_t i = 0; i < limits_.simulations;) {
                   const std::uint64_t rem = halving_count_ > 1 && halving_round_sims_
                                                    ? halving_round_end_ - i
                                                    : limits_.simulations - i;
                   const int           cur_batch = static_cast<int>(std::min<std::uint64_t>(limits_.batch_size, rem));
                   std::uint64_t       ran       = 0;
-                  if (interrupted() || !simulate_batch(cur_batch, rem, ran))
+                  if (interrupted() || !simulate_batch(cur_batch, rem, ran, inference ? &*inference : nullptr))
                     break;
                   i += ran;
                   advance_root_halving(i);
@@ -946,28 +1007,45 @@ namespace islay {
         int                                eval_idx   = -1;
       };
 
-      bool simulate_batch(int target_evals, std::uint64_t max_sims, std::uint64_t &sims_ran) {
-        thread_local std::array<PendingSim, 64> sims;
-        int                                     active_sims   = 0;
-        std::size_t                             pending_nodes = nodes_.size();
-        sims_ran                                              = 0;
+      struct Batch {
+        std::array<PendingSim, 64> sims;
+        std::vector<Board>         boards;
+        std::vector<Evaluation>    outputs;
+        std::uint64_t              ran{};
+        std::size_t                reserved{};
+        int                        active{};
+      };
 
-        thread_local std::vector<Board> eval_boards;
+      void revert_vloss(const PendingSim &sim) noexcept {
+        for (int i = sim.depth; i > 0; --i) {
+          auto &node = nodes_[sim.path[i]];
+          --node.visits;
+          node.value_sum += 1.0;
+        }
+      }
+
+      void discard_batch(const Batch &batch) noexcept {
+        for (int i = 0; i < batch.active; ++i)
+          revert_vloss(batch.sims[i]);
+      }
+
+      void prepare_batch(Batch &batch, int target_evals, std::uint64_t max_sims,
+                         std::size_t in_flight_nodes = 0, bool probe_cache = true) {
+        auto &sims        = batch.sims;
+        auto &active_sims = batch.active;
+        auto &sims_ran    = batch.ran;
+        auto &eval_boards = batch.boards;
+        active_sims    = 0;
+        sims_ran       = 0;
+        batch.reserved = 0;
         eval_boards.clear();
         eval_boards.reserve(static_cast<std::size_t>(target_evals));
+        std::size_t pending_nodes = nodes_.size() + in_flight_nodes;
 
         constexpr int       kMaxQueuedSims = 64;
         const std::uint64_t sim_cap        = std::min<std::uint64_t>(
                 max_sims,
                 static_cast<std::uint64_t>(std::min(kMaxQueuedSims, std::max(target_evals, target_evals * 4))));
-
-        auto revert_vloss = [&](const PendingSim &sim) noexcept {
-          for (int i = sim.depth; i > 0; --i) {
-            auto &node = nodes_[sim.path[i]];
-            --node.visits;
-            node.value_sum += 1.0;
-          }
-        };
 
         while (sims_ran < sim_cap && active_sims < kMaxQueuedSims &&
                eval_boards.size() < static_cast<std::size_t>(target_evals)) {
@@ -1040,7 +1118,7 @@ namespace islay {
             }
           }
 
-          if (existing_eval < 0) {
+          if (probe_cache && existing_eval < 0) {
             Evaluation cached_out;
             if (evaluator_.probe_cached(board, cached_out)) {
               const auto count = static_cast<std::size_t>(status.action_count());
@@ -1069,6 +1147,7 @@ namespace islay {
               break;
             }
             pending_nodes += count;
+            batch.reserved += count;
           }
           sim.board      = board;
           sim.leaf_index = index;
@@ -1083,46 +1162,83 @@ namespace islay {
           ++active_sims;
           ++sims_ran;
         }
+      }
 
+      void apply_batch(Batch &batch) {
+        auto &eval_outputs     = batch.outputs;
+        auto &sims             = batch.sims;
+        const auto active_sims = batch.active;
+        for (const auto &output : eval_outputs)
+          validate_evaluation(output);
+
+        for (int s = 0; s < active_sims; ++s) {
+          auto &sim = sims[s];
+          revert_vloss(sim);
+          const auto &out = eval_outputs[static_cast<std::size_t>(sim.eval_idx)];
+          const float val = network_value(out);
+          if (sim.needs_eval && nodes_[sim.leaf_index].state == State::Fresh) {
+            const auto status = game_status(sim.board);
+            const auto count  = static_cast<std::size_t>(status.action_count());
+            if (count <= nodes_.capacity() - nodes_.size())
+              expand_node_from_eval(sim.leaf_index, sim.board, status, out);
+          }
+          backprop_path(sim.path, sim.boards, sim.depth, val);
+        }
+      }
+
+      bool evaluate_batch(Batch &batch, BatchInference *inference) {
         if (interrupted()) {
-          for (int s = 0; s < active_sims; ++s)
-            revert_vloss(sims[s]);
+          discard_batch(batch);
           return false;
         }
-        if (sims_ran == 0)
-          return false;
-
-        if (!eval_boards.empty()) {
-          thread_local std::vector<Evaluation> eval_outputs;
-          eval_outputs.resize(eval_boards.size());
-          evaluator_.evaluate(eval_boards, eval_outputs, stop_);
-          result_.evaluations += eval_boards.size();
-          if (interrupted()) {
-            for (int s = 0; s < active_sims; ++s)
-              revert_vloss(sims[s]);
-            return false;
-          }
-          for (std::size_t i = 0; i < eval_outputs.size(); ++i)
-            validate_evaluation(eval_outputs[i]);
-
-          for (int s = 0; s < active_sims; ++s) {
-            auto &sim = sims[s];
-            revert_vloss(sim);
-            const auto &out = eval_outputs[static_cast<std::size_t>(sim.eval_idx)];
-            const float val = network_value(out);
-            if (sim.needs_eval && nodes_[sim.leaf_index].state != State::Expanded) {
-              const auto status = game_status(sim.board);
-              const auto count  = static_cast<std::size_t>(status.action_count());
-              if (count <= nodes_.capacity() - nodes_.size())
-                expand_node_from_eval(sim.leaf_index, sim.board, status, out);
-            }
-            backprop_path(sim.path, sim.boards, sim.depth, val);
-          }
+        if (batch.boards.empty())
+          return true;
+        batch.outputs.resize(batch.boards.size());
+        if (inference) {
+          inference->submit(batch.boards, batch.outputs);
+          inference->wait(limits_.deadline, stop_);
+        } else {
+          evaluator_.evaluate(batch.boards, batch.outputs, stop_);
         }
-
-        if (result_.reason == MctsStop::MemoryLimit)
+        result_.evaluations += batch.boards.size();
+        if (interrupted()) {
+          discard_batch(batch);
           return false;
+        }
+        apply_batch(batch);
         return true;
+      }
+
+      bool simulate_batch(int target_evals, std::uint64_t max_sims, std::uint64_t &ran, BatchInference *inference) {
+        thread_local Batch current;
+        prepare_batch(current, target_evals, max_sims);
+        ran = current.ran;
+        if (interrupted() || !inference || current.boards.empty() || ran == max_sims ||
+            result_.reason == MctsStop::MemoryLimit)
+          return evaluate_batch(current, inference) && ran != 0 && result_.reason != MctsStop::MemoryLimit;
+
+        thread_local Batch next;
+        current.outputs.resize(current.boards.size());
+        inference->submit(current.boards, current.outputs);
+        // The evaluator owns the cache until it finishes this batch.
+        const auto previous_reason = result_.reason;
+        prepare_batch(next, target_evals, max_sims - ran, current.reserved, false);
+        if (result_.reason == MctsStop::MemoryLimit)
+          result_.reason = previous_reason;
+        inference->wait(limits_.deadline, stop_);
+        result_.evaluations += current.boards.size();
+        if (interrupted()) {
+          discard_batch(next);
+          discard_batch(current);
+          return false;
+        }
+        apply_batch(current);
+        if (limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) {
+          discard_batch(next);
+          return false;
+        }
+        ran += next.ran;
+        return evaluate_batch(next, inference) && result_.reason != MctsStop::MemoryLimit;
       }
 
       Index most_visited(Index parent) const {

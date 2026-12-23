@@ -414,12 +414,33 @@ namespace islay {
         if (!valid_result(start, batch_res, batch_limits) || batch_res.simulations != 64 || batch_eval.calls == 0)
           return false;
 
+        batch_limits.async_batch = true;
+        batch_limits.simulations = 67;
+        const auto overlapped = mcts_search(start, Rule::Othello, batch_eval, batch_limits);
+        if (!valid_result(start, overlapped, batch_limits) || overlapped.simulations != 67)
+          return false;
+
+        TestEvaluator cancelled_eval;
+        cancelled_eval.cancel_on = 2;
+        const auto cancelled =
+                mcts_search(start, Rule::Othello, cancelled_eval, batch_limits, cancelled_eval.cancel.get_token());
+        if (!valid_result(start, cancelled, batch_limits) || cancelled.reason != MctsStop::Cancelled)
+          return false;
+
         MctsLimits mem_limits = batch_limits;
+        mem_limits.async_batch = false;
+        mem_limits.simulations = 64;
         mem_limits.batch_size = 8;
         mem_limits.tree_bytes = 4096;
         const auto mem_res    = mcts_search(start, Rule::Othello, batch_eval, mem_limits);
         if (!valid_result(start, mem_res, mem_limits) || mem_res.reason != MctsStop::MemoryLimit ||
             mem_res.simulations >= 64)
+          return false;
+
+        mem_limits.async_batch = true;
+        mem_limits.tree_bytes = 512;
+        const auto async_mem = mcts_search(start, Rule::Othello, batch_eval, mem_limits);
+        if (!valid_result(start, async_mem, mem_limits) || async_mem.reason != MctsStop::MemoryLimit)
           return false;
 
         auto bad_limits       = batch_limits;

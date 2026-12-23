@@ -36,6 +36,7 @@ namespace islay {
     int                                     batch_size             = 1;
     bool                                    q_aware_early_stop     = true;
     bool                                    root_halving          = false;
+    bool                                    async_batch           = false;
     bool                                    stop_on_proven         = false;
     bool                                    tactical_bias          = false;
     double                                  fpu_reduction          = 0.2;

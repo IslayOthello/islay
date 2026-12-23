@@ -98,6 +98,7 @@ namespace islay {
       cached_backend_.reset();
     }
     CachedEvaluator *cache   = eval_cache_.get();
+    limits.async_batch        = limits.async_batch && cache;
     const auto       started = MctsClock::now();
     limits.progress          = [this, board, started](const MctsResult &progress) {
       std::ostringstream message;
