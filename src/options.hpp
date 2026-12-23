@@ -18,6 +18,7 @@ namespace islay {
     int         mcts_hash_mib     = 64;
     int         mcts_batch        = 12;
     bool        mcts_q_aware_stop = true;
+    bool        mcts_root_halving = false;
     std::string eval_file;
   };
 

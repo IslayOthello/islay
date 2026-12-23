@@ -375,6 +375,28 @@ namespace islay {
       }
 
       {
+        Options options;
+        if (options.mcts_root_halving || !apply_option(options, "MctsRootHalving", "true") ||
+            !options.mcts_root_halving)
+          return false;
+
+        TestEvaluator ranked;
+        ranked.output.logits[19] = 2.0f;
+        ranked.output.logits[26] = 1.0f;
+        MctsLimits halving_limits = limits;
+        halving_limits.root_halving = true;
+        halving_limits.simulations = 8;
+        for (int batch: {1, 12}) {
+          halving_limits.batch_size = batch;
+          const auto result = mcts_search(start, Rule::Othello, ranked, halving_limits);
+          if (!valid_result(start, result, halving_limits) || result.best_move != 19 || result.simulations != 8 ||
+              result.actions[0].visits != 3 || result.actions[1].visits != 3 ||
+              result.actions[2].visits != 1 || result.actions[3].visits != 1)
+            return false;
+        }
+      }
+
+      {
         if (Options{}.mcts_batch != 12)
           return false;
 

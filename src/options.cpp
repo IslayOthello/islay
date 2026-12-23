@@ -99,6 +99,18 @@ namespace islay {
                          }
                          return false;
                        }},
+            OptionSpec{"MctsRootHalving",
+                       "check",
+                       "false",
+                       {},
+                       0,
+                       0,
+                       [](Options &o, const std::string &v) {
+                         if (!iequals(v, "true") && !iequals(v, "false"))
+                           return false;
+                         o.mcts_root_halving = iequals(v, "true");
+                         return true;
+                       }},
             OptionSpec{"PerftHash",
                        "spin",
                        "512",

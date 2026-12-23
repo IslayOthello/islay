@@ -286,6 +286,7 @@ namespace islay {
 
               const bool is_timed_search    = (limits_.deadline != MctsClock::time_point::max() &&
                                                limits_.simulations == std::numeric_limits<std::uint64_t>::max());
+              init_root_halving(is_timed_search);
               auto       check_early_cutoff = [&](std::uint64_t sim_count) -> bool {
                 if (!is_timed_search || nodes_[0].child_count == 0)
                   return false;
@@ -309,7 +310,7 @@ namespace islay {
                   result_.reason = MctsStop::Deadline;
                   return true;
                 }
-                if (sim_count < 256 || (sim_count & 63) != 0)
+                if (halving_count_ || sim_count < 256 || (sim_count & 63) != 0)
                   return false;
                 std::uint64_t n_best   = 0;
                 std::uint64_t n_second = 0;
@@ -353,12 +354,15 @@ namespace islay {
 
               if (limits_.batch_size > 1) {
                 for (std::uint64_t i = 0; i < limits_.simulations;) {
-                  const std::uint64_t rem       = limits_.simulations - i;
+                  const std::uint64_t rem = halving_count_ > 1 && halving_round_sims_
+                                                   ? halving_round_end_ - i
+                                                   : limits_.simulations - i;
                   const int           cur_batch = static_cast<int>(std::min<std::uint64_t>(limits_.batch_size, rem));
                   std::uint64_t       ran       = 0;
                   if (interrupted() || !simulate_batch(cur_batch, rem, ran))
                     break;
                   i += ran;
+                  advance_root_halving(i);
                   report_progress();
                   if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) || check_early_cutoff(i))
                     break;
@@ -367,6 +371,7 @@ namespace islay {
                 for (std::uint64_t i = 0; i < limits_.simulations; ++i) {
                   if (interrupted() || !simulate())
                     break;
+                  advance_root_halving(i + 1);
                   if ((i & 127) == 127)
                     report_progress();
                   if ((limits_.stop_on_proven && nodes_[0].proven != Proven::Unknown) || check_early_cutoff(i + 1))
@@ -402,6 +407,100 @@ namespace islay {
       std::vector<MctsTTEntry> *tt_      = nullptr;
       std::size_t               tt_mask_ = 0;
       std::uint16_t             tt_gen_  = 1;
+
+      struct RootCandidate {
+        Index         index;
+        std::uint64_t starting_visits;
+      };
+      std::array<RootCandidate, kPolicySize> halving_candidates_{};
+      int                                    halving_count_      = 0;
+      std::uint64_t                          halving_round_sims_ = 0;
+      std::uint64_t                          halving_round_end_  = 0;
+      MctsClock::duration                    halving_round_time_{};
+      MctsClock::time_point                  halving_round_deadline_{};
+
+      void init_root_halving(bool timed) {
+        const auto &root = nodes_[0];
+        if (!limits_.root_halving || limits_.exploration || root.child_count < 2 ||
+            (!timed && limits_.simulations == std::numeric_limits<std::uint64_t>::max()))
+          return;
+        constexpr int kMaxRootCandidates = 8;
+        const int count = std::min<int>(kMaxRootCandidates, root.child_count);
+        int rounds = 0;
+        for (int n = count; n > 1; n = (n + 1) / 2)
+          ++rounds;
+        if (timed) {
+          const auto now          = MctsClock::now();
+          halving_round_time_     = (limits_.deadline - now) / rounds;
+          halving_round_deadline_ = now + halving_round_time_;
+        } else {
+          halving_round_sims_ = limits_.simulations / rounds;
+          if (halving_round_sims_ < static_cast<std::uint64_t>(count))
+            return;
+          halving_round_end_ = halving_round_sims_;
+        }
+        for (int i = 0; i < root.child_count; ++i) {
+          const Index index = root.first_child + i;
+          halving_candidates_[i] = {index, nodes_[index].visits};
+        }
+        std::partial_sort(halving_candidates_.begin(), halving_candidates_.begin() + count,
+                          halving_candidates_.begin() + root.child_count, [&](const auto &a, const auto &b) {
+                            const auto &left = nodes_[a.index];
+                            const auto &right = nodes_[b.index];
+                            if ((left.proven == Proven::Win) != (right.proven == Proven::Win))
+                              return left.proven != Proven::Win;
+                            return left.prior != right.prior ? left.prior > right.prior : a.index < b.index;
+                          });
+        halving_count_ = count;
+      }
+
+      bool halving_better(Index a, Index b) const noexcept {
+        const auto score = [](const Node &child) {
+          if (child.proven == Proven::Loss)
+            return 2.0;
+          if (child.proven == Proven::Win)
+            return -2.0;
+          if (child.proven == Proven::Draw)
+            return 0.0;
+          return child.visits ? child.value_sum / static_cast<double>(child.visits)
+                              : -std::numeric_limits<double>::infinity();
+        };
+        const auto &left = nodes_[a];
+        const auto &right = nodes_[b];
+        const double qa = score(left);
+        const double qb = score(right);
+        if ((left.proven == Proven::Win) != (right.proven == Proven::Win))
+          return left.proven != Proven::Win;
+        if (qa != qb)
+          return qa > qb;
+        return left.prior != right.prior ? left.prior > right.prior : a < b;
+      }
+
+      void advance_root_halving(std::uint64_t simulations) {
+        if (halving_count_ <= 1)
+          return;
+        if (halving_round_sims_) {
+          if (simulations < halving_round_end_)
+            return;
+          halving_round_end_ += halving_round_sims_;
+        } else {
+          if (MctsClock::now() < halving_round_deadline_)
+            return;
+          for (int i = 0; i < halving_count_; ++i) {
+            const auto &candidate = halving_candidates_[i];
+            const auto &child = nodes_[candidate.index];
+            if (child.proven != Proven::Win && child.visits == candidate.starting_visits)
+              return;
+          }
+          halving_round_deadline_ += halving_round_time_;
+        }
+
+        std::sort(halving_candidates_.begin(), halving_candidates_.begin() + halving_count_,
+                  [&](const auto &a, const auto &b) { return halving_better(a.index, b.index); });
+        halving_count_ = (halving_count_ + 1) / 2;
+        for (int i = 0; i < halving_count_; ++i)
+          halving_candidates_[i].starting_visits = nodes_[halving_candidates_[i].index].visits;
+      }
 
       void init_tt(bool keep_contents) {
         std::uint16_t *gen_ptr = nullptr;
@@ -725,6 +824,21 @@ namespace islay {
       }
 
       Index select(Index parent) const {
+        if (parent == 0 && halving_count_) {
+          Index selected = std::numeric_limits<Index>::max();
+          auto fewest = std::numeric_limits<std::uint64_t>::max();
+          for (int i = 0; i < halving_count_; ++i) {
+            const auto &candidate = halving_candidates_[i];
+            const auto &child = nodes_[candidate.index];
+            const auto visits = child.visits - candidate.starting_visits;
+            if (child.proven != Proven::Win && visits < fewest) {
+              selected = candidate.index;
+              fewest = visits;
+            }
+          }
+          if (selected != std::numeric_limits<Index>::max())
+            return selected;
+        }
         const auto  &node = nodes_[parent];
         const double cpuct =
                 limits_.c_puct + std::log((static_cast<double>(node.visits) + kCpuctBase + 1.0) / kCpuctBase);
@@ -1015,6 +1129,21 @@ namespace islay {
           }
         }
         auto best_root_child   = most_visited(0);
+        if (halving_count_) {
+          best_root_child = halving_candidates_[0].index;
+          for (int i = 1; i < halving_count_; ++i) {
+            const Index index = halving_candidates_[i].index;
+            if (halving_better(index, best_root_child))
+              best_root_child = index;
+          }
+          if (nodes_[best_root_child].proven == Proven::Win) {
+            const auto &root = nodes_[0];
+            for (Index index = root.first_child; index < root.first_child + root.child_count; ++index) {
+              if (halving_better(index, best_root_child))
+                best_root_child = index;
+            }
+          }
+        }
         auto pick_proven_child = [&](Proven child_proven) {
           double best_v = -2.0;
           for (Index i = nodes_[0].first_child; i < nodes_[0].first_child + nodes_[0].child_count; ++i) {
