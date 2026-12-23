@@ -19,6 +19,7 @@ namespace islay {
     int         mcts_batch        = 12;
     bool        mcts_q_aware_stop = true;
     bool        mcts_root_halving = false;
+    bool        mcts_adaptive_time = false;
     std::string eval_file;
   };
 

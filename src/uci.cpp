@@ -697,8 +697,14 @@ namespace islay {
             alloc = std::min(alloc, usable * 3 / 10);
             alloc = std::max(alloc, std::int64_t{10});
 
-            const std::int64_t ipc_margin = 8;
-            limits.deadline               = Clock::now() + std::chrono::milliseconds(alloc - ipc_margin);
+            constexpr std::int64_t ipc_margin = 8;
+            const auto             now        = Clock::now();
+            limits.deadline                   = now + std::chrono::milliseconds(alloc - ipc_margin);
+            if (options_.mcts_adaptive_time && !options_.mcts_root_halving && disc_count < 46) {
+              const auto hard_alloc = std::max(alloc, std::min(alloc + alloc / 2, usable * 3 / 10));
+              limits.soft_deadline  = limits.deadline;
+              limits.deadline       = now + std::chrono::milliseconds(hard_alloc - ipc_margin);
+            }
           }
         }
 

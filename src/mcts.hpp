@@ -27,6 +27,7 @@ namespace islay {
     std::uint64_t                           simulations            = 800;
     std::size_t                             tree_bytes             = 64 * 1024 * 1024;
     MctsClock::time_point                   deadline               = MctsClock::time_point::max();
+    MctsClock::time_point                   soft_deadline          = MctsClock::time_point::max();
     double                                  c_puct                 = 1.5;
     const RootExploration                  *exploration            = nullptr;
     int                                     endgame_solver_empties = 16;

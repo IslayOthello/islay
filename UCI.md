@@ -64,6 +64,7 @@ option name MctsHash type spin default 64 min 1 max 4096
 option name MctsBatch type spin default 12 min 1 max 16
 option name MctsQAwareStop type check default true
 option name MctsRootHalving type check default false
+option name MctsAdaptiveTime type check default false
 option name PerftHash type spin default 512 min 1 max 65536
 uciok
 ```
@@ -206,6 +207,7 @@ setoption name <name> value <value>
 | MctsBatch | spin | 12 | MCTS leaf evaluations per batch, 1 to 16; larger values use virtual loss and may change playing strength |
 | MctsQAwareStop | check | true | Only early-stop timed search when the visit leader also leads runner-up Q by at least 0.05 |
 | MctsRootHalving | check | false | Try deterministic sequential halving over up to eight root moves ordered by policy prior |
+| MctsAdaptiveTime | check | false | Use soft and hard deadlines for Fischer search before the exact endgame |
 | PerftHash | spin | 512 | Integer MiB from 1 to 65536 |
 
 Root halving shares each round's simulations among the remaining candidates and
@@ -213,6 +215,11 @@ ranks them by search Q, with proven outcomes taken into account. Fixed-node
 search divides its node budget into rounds. Timed search divides the clock
 allocation into rounds and skips the visit-lead early cutoff while halving is
 active. The normal exact-root solver and proven-move selection take precedence.
+
+Adaptive timing treats the usual Fischer allocation as a soft deadline. It can
+extend to 1.5 times that allocation, capped at 30% of usable clock time. The
+soft stop requires three spaced checks with the same visit leader and a clear
+lead in visits and Q. This option applies above 18 empties with root halving off.
 
 Changing an option clears the cache. Changing `PerftHash` resizes it.
 Allocation is rounded down to a power-of-two number of entries.

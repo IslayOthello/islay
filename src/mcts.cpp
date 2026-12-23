@@ -286,6 +286,17 @@ namespace islay {
 
               const bool is_timed_search    = (limits_.deadline != MctsClock::time_point::max() &&
                                                limits_.simulations == std::numeric_limits<std::uint64_t>::max());
+              const bool adaptive_time      = limits_.soft_deadline != MctsClock::time_point::max();
+              std::uint64_t next_time_check = 256;
+              auto next_stability_check     = start;
+              std::chrono::milliseconds stability_interval{};
+              if (adaptive_time) {
+                const auto interval = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        (limits_.soft_deadline - start) / 8);
+                stability_interval = std::clamp(interval, std::chrono::milliseconds(10), std::chrono::milliseconds(100));
+              }
+              Index previous_leader         = std::numeric_limits<Index>::max();
+              int stable_checks             = 0;
               init_root_halving(is_timed_search);
               auto       check_early_cutoff = [&](std::uint64_t sim_count) -> bool {
                 if (!is_timed_search || nodes_[0].child_count == 0)
@@ -310,12 +321,21 @@ namespace islay {
                   result_.reason = MctsStop::Deadline;
                   return true;
                 }
-                if (halving_count_ || sim_count < 256 || (sim_count & 63) != 0)
+                if (halving_count_ || (adaptive_time ? sim_count < next_time_check
+                                                    : sim_count < 256 || (sim_count & 63) != 0))
                   return false;
+                if (adaptive_time) {
+                  next_time_check = sim_count + 64;
+                  const auto now = MctsClock::now();
+                  if (now < next_stability_check)
+                    return false;
+                  next_stability_check = now + stability_interval;
+                }
                 std::uint64_t n_best   = 0;
                 std::uint64_t n_second = 0;
                 double        q_best   = 0.0;
                 double        q_second = 0.0;
+                Index         leader   = 0;
                 for (Index c = 0; c < nodes_[0].child_count; ++c) {
                   const auto  &child = nodes_[nodes_[0].first_child + c];
                   const auto   v     = child.visits;
@@ -325,12 +345,25 @@ namespace islay {
                     q_second = q_best;
                     n_best   = v;
                     q_best   = q;
+                    leader   = nodes_[0].first_child + c;
                   } else if (v > n_second) {
                     n_second = v;
                     q_second = q;
                   }
                 }
-                const auto now          = MctsClock::now();
+                const auto now = MctsClock::now();
+                if (adaptive_time) {
+                  const bool confident = n_second >= 8 && n_best >= 1.3 * n_second && q_best - q_second >= 0.05;
+                  if (confident)
+                    stable_checks = leader == previous_leader ? std::min(stable_checks + 1, 3) : 1;
+                  else
+                    stable_checks = 0;
+                  previous_leader = leader;
+                  if (now < limits_.soft_deadline || stable_checks < 3)
+                    return false;
+                  result_.reason = MctsStop::Deadline;
+                  return true;
+                }
                 const auto elapsed      = now - start;
                 const auto total_budget = limits_.deadline - start;
                 if (n_best >= 4 * n_second && elapsed * 3 >= total_budget &&

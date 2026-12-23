@@ -376,6 +376,10 @@ namespace islay {
 
       {
         Options options;
+        if (options.mcts_adaptive_time || !apply_option(options, "MctsAdaptiveTime", "true") ||
+            !options.mcts_adaptive_time || apply_option(options, "MctsAdaptiveTime", "invalid") ||
+            !apply_option(options, "MctsAdaptiveTime", "false") || options.mcts_adaptive_time)
+          return false;
         if (options.mcts_root_halving || !apply_option(options, "MctsRootHalving", "true") ||
             !options.mcts_root_halving)
           return false;
